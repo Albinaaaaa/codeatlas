@@ -26,6 +26,8 @@ type Group = {
     incomplete_cases: number;
     missing_cases: number;
     graded_cases: number;
+    recovered_cases: number;
+    recovered_graded_cases: number;
     facts_covered: number;
     facts_total: number;
     metrics: Record<string, Metric>;
@@ -91,6 +93,13 @@ export default function ExperimentResults({
                 {safe_error && (
                     <Alert variant="destructive">
                         <AlertDescription>{safe_error}</AlertDescription>
+                    </Alert>
+                )}
+                {summary?.groups.some((group) => group.recovered_cases > 0) && (
+                    <Alert>
+                        <AlertDescription>
+                            {t('research.recovery_results_help')}
+                        </AlertDescription>
                     </Alert>
                 )}
                 <p className="max-w-3xl text-sm text-muted-foreground">
@@ -280,6 +289,18 @@ export default function ExperimentResults({
                                                         }{' '}
                                                         {t(
                                                             'research.graded_short',
+                                                        )}
+                                                        {group.recovered_cases >
+                                                            0 && (
+                                                            <p className="mt-1 text-xs text-muted-foreground">
+                                                                {t(
+                                                                    'research.recovered_cases',
+                                                                    {
+                                                                        count: group.recovered_cases,
+                                                                        graded: group.recovered_graded_cases,
+                                                                    },
+                                                                )}
+                                                            </p>
                                                         )}
                                                     </td>
                                                     <td className="p-2">

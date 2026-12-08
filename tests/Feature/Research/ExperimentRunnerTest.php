@@ -2,8 +2,11 @@
 
 namespace Tests\Feature\Research;
 
+use App\Inference\OllamaInference;
 use App\Models\CodeChunk;
 use App\Models\ThesisExperimentAttempt;
+use App\Research\DatasetValidator;
+use App\Research\RecordExperiment;
 use App\Research\RunExperiments;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
@@ -108,6 +111,39 @@ class ExperimentRunnerTest extends TestCase
         $again = $runner->run($fixture['path'], 1, resume: true);
         $this->assertSame([0, 9, 0], [$again['attempted'], $again['skipped'], $again['remaining']]);
         $this->assertDatabaseCount('thesis_experiment_attempts', 11);
+    }
+
+    public function test_shared_prompt_planning_preserves_the_original_model_specific_experiment_identity(): void
+    {
+        $fixture = $this->researchFixture();
+        $dataset = app(DatasetValidator::class)->validate($fixture['path']);
+        $question = $dataset['questions'][0];
+        $records = app(RecordExperiment::class);
+        $cases = [];
+        foreach (config('thesis.models') as $model) {
+            foreach (config('thesis.methods') as $method) {
+                $prepared = app(OllamaInference::class)->prepare(...$question->inferenceArguments($method, $model));
+                foreach ([1, 2] as $repetition) {
+                    $cases[] = ['question_id' => $question->id, 'revision_id' => $question->revisionId,
+                        'revision_fingerprint' => $question->fingerprint, 'model' => $model, 'method' => $method,
+                        'repetition_index' => $repetition, 'prompt_sha256' => $prepared['context']['prompt_hash']];
+                }
+            }
+        }
+        usort($cases, fn (array $a, array $b): int => strcmp(
+            $records->identityHash(['seed' => config('thesis.generation.seed'), 'case' => $a]),
+            $records->identityHash(['seed' => config('thesis.generation.seed'), 'case' => $b])));
+        $identity = $records->identityHash(['runner_version' => 'sequential-matrix-v1',
+            'dataset_sha256' => $dataset['dataset_sha256'], 'configuration' => config('thesis'),
+            'endpoint' => config('services.ollama.url'), 'repetitions' => 2, 'matrix' => $cases]);
+
+        $report = app(RunExperiments::class)->run($fixture['path'], 2, dryRun: true, expectedExperimentId: $identity);
+        $this->assertSame($identity, $report['experiment_id']);
+        foreach ($cases as $index => $case) {
+            $this->assertSame($case, array_intersect_key($report['cases'][$index], $case));
+        }
+        $this->assertDatabaseCount('thesis_experiment_attempts', 0);
+        Http::assertNothingSent();
     }
 
     public function test_limit_and_cooperative_interruption_leave_missing_cases_resumable(): void

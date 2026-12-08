@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Research\CreateResearchExperiment;
 use Carbon\CarbonInterface;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
@@ -74,6 +75,7 @@ class ExperimentController extends Controller
 
         return Inertia::render('projects/research/experiments/show', [
             'project' => $project->only(['id', 'name']), 'experiment' => $this->summary($experiment),
+            'failure_summary' => $this->failureSummary($experiment),
             'failures' => ! $resultsUnlocked || $experiment->experiment_identity === null ? [] : ThesisExperimentAttempt::query()
                 ->where('project_id', $project->id)->where('experiment_key', $experiment->experiment_identity)
                 ->whereIn('status', ['failed', 'incomplete'])->latest('id')->limit(50)
@@ -108,15 +110,18 @@ class ExperimentController extends Controller
         return back();
     }
 
-    public function resume(Project $project, ResearchExperiment $experiment): RedirectResponse
+    public function resume(Request $request, Project $project, ResearchExperiment $experiment): RedirectResponse
     {
         $this->authorizeExperiment($project, $experiment);
-        [$identity, $retryBeforeAttemptId] = DB::transaction(function () use ($experiment, $project): array {
+        $request->validate(['recover' => ['sometimes', 'boolean']]);
+        $recover = $request->boolean('recover');
+        [$identity, $retryBeforeAttemptId] = DB::transaction(function () use ($experiment, $project, $recover): array {
             $locked = ResearchExperiment::query()->lockForUpdate()->findOrFail($experiment->id);
-            $retryFailures = ($locked->failed_cases > 0 || $locked->incomplete_cases > 0) && $locked->manual_retry_rounds < 2;
-            if (! in_array($locked->status, ['partially_completed', 'interrupted'], true)
-                || ($locked->pending_cases === 0 && ! $retryFailures)
-                || $locked->getAttribute('results_unlocked_at') !== null) {
+            if (! $locked->canResume()) {
+                throw ValidationException::withMessages(['experiment' => __('ui.research.experiment_not_resumable')]);
+            }
+            $retryFailures = $locked->failed_cases > 0 || $locked->incomplete_cases > 0;
+            if ($recover && ! $retryFailures) {
                 throw ValidationException::withMessages(['experiment' => __('ui.research.experiment_not_resumable')]);
             }
             $retryBeforeAttemptId = $retryFailures ? (int) ThesisExperimentAttempt::query()->where('project_id', $project->id)
@@ -129,7 +134,8 @@ class ExperimentController extends Controller
             return [$identity, $retryBeforeAttemptId];
         });
         RunResearchExperimentBatchJob::dispatch($experiment->id, $identity, 1,
-            retryFailed: $retryBeforeAttemptId !== null, retryBeforeAttemptId: $retryBeforeAttemptId)->onConnection('redis')->onQueue('research');
+            retryFailed: $retryBeforeAttemptId !== null, retryBeforeAttemptId: $retryBeforeAttemptId,
+            recover: $recover)->onConnection('redis')->onQueue('research');
 
         return back();
     }
@@ -137,6 +143,30 @@ class ExperimentController extends Controller
     private function authorizeProject(Project $project): void
     {
         Gate::authorize('view', $project);
+    }
+
+    /** @return array{output_limit: int, connection_or_timeout: int, other: int} */
+    private function failureSummary(ResearchExperiment $experiment): array
+    {
+        $counts = ['output_limit' => 0, 'connection_or_timeout' => 0, 'other' => 0];
+        if ($experiment->experiment_identity === null) {
+            return $counts;
+        }
+        $history = ThesisExperimentAttempt::query()->where('project_id', $experiment->project_id)
+            ->where('experiment_key', $experiment->experiment_identity)->latest('id')->get(['id', 'case_key', 'status']);
+        $ids = $history->groupBy('case_key')->filter(fn ($attempts): bool => ! $attempts->contains('status', 'successful'))
+            ->map(fn ($attempts): int => $attempts->first()->id);
+        foreach (ThesisExperimentAttempt::query()->whereIn('id', $ids)->cursor() as $attempt) {
+            $inference = $attempt->details()['inference'] ?? [];
+            $reason = ($inference['completion']['stop_reason'] ?? null) === 'length' ? 'output_limit'
+                : (in_array($inference['error']['message'] ?? null, [
+                    'Ollama generation failed: connection failure or timeout.',
+                    'Ollama model inspection failed: connection failure or timeout.',
+                ], true) ? 'connection_or_timeout' : 'other');
+            $counts[$reason]++;
+        }
+
+        return $counts;
     }
 
     private function authorizeExperiment(Project $project, ResearchExperiment $experiment): void
@@ -151,6 +181,7 @@ class ExperimentController extends Controller
         return [...$experiment->only(['id', 'status', 'repetitions', 'total_cases', 'preparation_total', 'preparation_completed',
             'attempted_cases', 'completed_cases', 'failed_cases', 'incomplete_cases', 'pending_cases', 'skipped_cases', 'safe_error',
             'started_at', 'heartbeat_at', 'finished_at', 'dataset_sha256', 'revision_fingerprints']),
+            'can_resume' => $experiment->canResume(),
             'dataset' => ['id' => $experiment->dataset->id, 'name' => $experiment->dataset->dataset_id,
                 'version' => $experiment->dataset->dataset_version, 'revision' => $experiment->dataset->revision->identifier]];
     }

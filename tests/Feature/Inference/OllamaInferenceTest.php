@@ -75,6 +75,87 @@ class OllamaInferenceTest extends TestCase
         $this->assertSame(hash('sha256', $this->metadata()['system']), $result['model_metadata']['system_sha256']);
     }
 
+    public function test_recovery_uses_verified_actual_tokens_without_changing_the_prompt_or_context_window(): void
+    {
+        $revision = $this->indexed();
+        $model = 'qwen2.5-coder:1.5b';
+        $context = app(BuildContext::class)->build($revision->id, 'What does answer return?', 'keyword', $model);
+        $window = $context['token_usage']['prompt_with_margin_tokens'] + 512;
+        config(['thesis.context_window_tokens' => $window]);
+        $configuration = config('thesis');
+        $this->fakeSuccess($model);
+        $evidence = ['prompt_sha256' => $context['prompt_hash'], 'prompt_eval_count' => 50];
+
+        $result = app(OllamaInference::class)->ask($revision->id, 'What does answer return?', 'keyword', $model,
+            maxOutputTokens: 2048, timeoutSeconds: 1200, recoveryTokenEvidence: $evidence);
+
+        $this->assertSame($context['prompt_hash'], $result['prompt_hash']);
+        $this->assertSame($context['selected_chunks'], $result['selected_chunks']);
+        $this->assertSame($window, $result['generation_options']['num_ctx']);
+        $this->assertGreaterThan(512, $result['generation_options']['num_predict']);
+        $this->assertLessThanOrEqual(2048, $result['generation_options']['num_predict']);
+        $this->assertSame($evidence, $result['request']['recovery_token_evidence']);
+        $this->assertSame(1200, $result['request']['timeout_seconds']);
+        $this->assertSame($configuration, $result['protocol_configuration']);
+        $this->assertSame($configuration, config('thesis'));
+        $this->assertTrue($result['token_comparison']['actual_prompt_plus_output_reserve_fits_num_ctx']);
+    }
+
+    public function test_recovery_rejects_mismatched_token_evidence_or_an_exhausted_context_window_before_http(): void
+    {
+        $revision = $this->indexed();
+        $model = 'qwen2.5-coder:1.5b';
+        $context = app(BuildContext::class)->build($revision->id, 'What does answer return?', 'keyword', $model);
+        foreach ([['prompt_sha256' => str_repeat('0', 64), 'prompt_eval_count' => 50],
+            ['prompt_sha256' => $context['prompt_hash'], 'prompt_eval_count' => 8192]] as $evidence) {
+            try {
+                app(OllamaInference::class)->ask($revision->id, 'What does answer return?', 'keyword', $model,
+                    maxOutputTokens: 2048, recoveryTokenEvidence: $evidence);
+                $this->fail('Invalid recovery token evidence must be rejected.');
+            } catch (\InvalidArgumentException $error) {
+                $this->assertStringContainsString('Recovery', $error->getMessage());
+            }
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_recovery_sampling_breaks_greedy_repetition_without_changing_the_frozen_prompt_or_protocol(): void
+    {
+        $revision = $this->indexed();
+        $model = 'qwen2.5-coder:1.5b';
+        $context = app(BuildContext::class)->build($revision->id, 'What does answer return?', 'keyword', $model);
+        $configuration = config('thesis');
+        $this->fakeSuccess($model);
+
+        $result = app(OllamaInference::class)->ask($revision->id, 'What does answer return?', 'keyword', $model,
+            maxOutputTokens: 4096, timeoutSeconds: 1200, recoverySeed: 43);
+
+        $this->assertSame($context['prompt_hash'], $result['prompt_hash']);
+        $this->assertSame($context['selected_chunks'], $result['selected_chunks']);
+        $this->assertSame($configuration, $result['protocol_configuration']);
+        $this->assertSame($configuration, config('thesis'));
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/api/generate')
+            && $request['prompt'] === $context['prompt'] && $request['model'] === $model
+            && $request['options']['temperature'] === 0.2 && $request['options']['seed'] === 43
+            && $request['options']['repeat_penalty'] === 1.2 && $request['options']['repeat_last_n'] === 256
+            && $request['options']['num_predict'] === 4096 && $request['options']['num_ctx'] === 8192);
+    }
+
+    public function test_recovery_sampling_rejects_invalid_seeds_or_missing_output_allowance_before_http(): void
+    {
+        $revision = $this->indexed();
+        foreach ([[null, 43], [4096, -1]] as [$output, $seed]) {
+            try {
+                app(OllamaInference::class)->ask($revision->id, 'answer', 'keyword', 'qwen2.5-coder:1.5b',
+                    maxOutputTokens: $output, recoverySeed: $seed);
+                $this->fail('Invalid recovery sampling must be rejected.');
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertStringContainsString('Recovery sampling', $exception->getMessage());
+            }
+        }
+        Http::assertNothingSent();
+    }
+
     public static function models(): array
     {
         return [['qwen2.5-coder:1.5b'], ['qwen2.5-coder:7b'], ['qwen2.5-coder:14b']];

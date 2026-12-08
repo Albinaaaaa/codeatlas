@@ -10,9 +10,7 @@ export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, process.cwd(), '');
 
     const phpBinary =
-        process.env.WAYFINDER_PHP_BINARY ||
-        env.WAYFINDER_PHP_BINARY ||
-        'php';
+        process.env.WAYFINDER_PHP_BINARY || env.WAYFINDER_PHP_BINARY || 'php';
 
     return {
         server: {
@@ -21,6 +19,10 @@ export default defineConfig(({ mode }) => {
             strictPort: true,
             hmr: {
                 host: env.VITE_HMR_HOST || 'localhost',
+            },
+            watch: {
+                usePolling: true,
+                ignored: ['**/storage/**', '**/vendor/**'],
             },
         },
         plugins: [

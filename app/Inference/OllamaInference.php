@@ -51,11 +51,54 @@ final class OllamaInference
         return $attempt;
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * @param  array{prompt_sha256: string, prompt_eval_count: int}|null  $recoveryTokenEvidence
+     * @return array<string, mixed>
+     */
     public function ask(int $revisionId, #[\SensitiveParameter] string $question, string $method, string $model,
-        ?int $lockWaitSeconds = null): array
+        ?int $lockWaitSeconds = null, ?int $maxOutputTokens = null, ?int $timeoutSeconds = null, ?array $recoveryTokenEvidence = null,
+        ?int $recoverySeed = null): array
     {
         $attempt = $this->prepare($revisionId, $question, $method, $model);
+        if ($recoverySeed !== null) {
+            if ($recoverySeed < 0 || $maxOutputTokens === null) {
+                throw new InvalidArgumentException('Recovery sampling requires a non-negative seed and an explicit output allowance.');
+            }
+            // A greedy retry can reproduce the same loop even with a larger output allowance.
+            $attempt['generation_options']['temperature'] = max(0.2, $attempt['generation_options']['temperature']);
+            $attempt['generation_options']['seed'] = $recoverySeed;
+            $attempt['generation_options']['repeat_penalty'] = max(1.2, $attempt['generation_options']['repeat_penalty']);
+            $attempt['generation_options']['repeat_last_n'] = 256;
+        }
+        if ($maxOutputTokens !== null) {
+            $context = &$attempt['context'];
+            $available = $context['limits']['context_window_tokens'] - $context['token_usage']['prompt_with_margin_tokens'];
+            if ($recoveryTokenEvidence !== null) {
+                if (! hash_equals($context['prompt_hash'], $recoveryTokenEvidence['prompt_sha256']) || $recoveryTokenEvidence['prompt_eval_count'] < 1) {
+                    throw new InvalidArgumentException('Recovery token evidence must match the unchanged prompt and contain a positive measured token count.');
+                }
+                // A verified prior measurement avoids treating the conservative byte estimate as the actual token count.
+                $measured = $recoveryTokenEvidence['prompt_eval_count'];
+                $margin = intdiv($measured * $context['limits']['safety_margin_percent'] + 99, 100);
+                $available = $context['limits']['context_window_tokens'] - $measured - $margin - $context['limits']['chat_template_allowance_tokens'];
+                $attempt['request']['recovery_token_evidence'] = $recoveryTokenEvidence;
+            }
+            if ($maxOutputTokens < $attempt['generation_options']['num_predict'] || $available < $attempt['generation_options']['num_predict']) {
+                throw new InvalidArgumentException('Recovery output must preserve the original output reserve and context window.');
+            }
+            $output = min($maxOutputTokens, $available);
+            $attempt['generation_options']['num_predict'] = $output;
+            $context['limits']['max_output_tokens'] = $output;
+            $context['token_usage']['reserved_output_tokens'] = $output;
+            $context['token_usage']['total_reserved_tokens'] = $context['token_usage']['prompt_with_margin_tokens'] + $output;
+            unset($context);
+        }
+        if ($timeoutSeconds !== null) {
+            if ($timeoutSeconds < $attempt['request']['timeout_seconds']) {
+                throw new InvalidArgumentException('Recovery timeout must not reduce the original timeout.');
+            }
+            $attempt['request']['timeout_seconds'] = $timeoutSeconds;
+        }
         $timeout = $attempt['request']['timeout_seconds'];
         $waitStarted = hrtime(true);
         $store = config('services.ollama.lock_store') ?: config('cache.default');

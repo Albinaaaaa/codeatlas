@@ -34,13 +34,16 @@ final class RunExperiments
     public function run(string $path, int $repetitions, bool $dryRun = false, ?int $limit = null,
         bool $resume = false, ?callable $progress = null, ?callable $stop = null,
         ?string $expectedExperimentId = null, ?array $expectedModelProvenance = null, bool $retryFailed = true,
-        ?callable $onPrepared = null, ?int $retryBeforeAttemptId = null): array
+        ?callable $onPrepared = null, ?int $retryBeforeAttemptId = null, bool $retryTruncated = true, bool $recover = false): array
     {
         if ($repetitions < 1 || ($limit !== null && $limit < 1)) {
             throw new InvalidArgumentException('Repetitions and limit must be positive integers.');
         }
         if ($retryBeforeAttemptId !== null && $retryBeforeAttemptId < 0) {
             throw new InvalidArgumentException('Retry cutoff must be a non-negative attempt ID.');
+        }
+        if ($recover && (! $resume || $dryRun || $expectedExperimentId === null || $retryBeforeAttemptId === null)) {
+            throw new InvalidArgumentException('Recovery requires a prepared resumable experiment and a fixed retry cutoff.');
         }
         $dataset = $this->validator->validate($path);
         if ($dataset['errors'] !== []) {
@@ -56,10 +59,10 @@ final class RunExperiments
         $questions = [];
         foreach ($dataset['questions'] as $question) {
             $questions[$question->id] = $question;
-            foreach (self::MODELS as $model) {
-                foreach (self::METHODS as $method) {
-                    // Preparation reuses inference validation and never contacts Ollama.
-                    $prepared = $this->inference->prepare(...$question->inferenceArguments($method, $model));
+            foreach (self::METHODS as $method) {
+                // Context and prompt construction are model-independent; validate once per retrieval method.
+                $prepared = $this->inference->prepare(...$question->inferenceArguments($method, self::MODELS[0]));
+                foreach (self::MODELS as $model) {
                     for ($repetition = 1; $repetition <= $repetitions; $repetition++) {
                         $cases[] = ['question_id' => $question->id, 'revision_id' => $question->revisionId,
                             'revision_fingerprint' => $question->fingerprint, 'model' => $model, 'method' => $method,
@@ -87,7 +90,7 @@ final class RunExperiments
                     throw new InvalidArgumentException('Verified model provenance is required to resume a prepared experiment.');
                 }
             }
-            foreach (ThesisExperimentAttempt::query()->where('experiment_key', $experiment)->where('status', 'successful')->get() as $saved) {
+            foreach (ThesisExperimentAttempt::query()->where('experiment_key', $experiment)->where('status', 'successful')->lazyById(5) as $saved) {
                 $savedProvenance = $saved->details()['model_provenance'] ?? null;
                 if (! is_array($savedProvenance) || $this->records->identityHash($savedProvenance) !== $this->records->identityHash($provenance[$saved->requested_model] ?? [])) {
                     throw new InvalidArgumentException('Saved successful model provenance changed; the experiment cannot resume.');
@@ -126,6 +129,13 @@ final class RunExperiments
 
                 continue;
             }
+            // Repeating the frozen prompt and token limit cannot fix a length-limited answer.
+            if ($resume && ! $recover && ! $retryTruncated && $case['status'] === 'incomplete'
+                && (ThesisExperimentAttempt::query()->findOrFail($previousAttemptId)->details()['inference']['completion']['stop_reason'] ?? null) === 'length') {
+                $deferred++;
+
+                continue;
+            }
             if ($resume && in_array($case['status'], ['failed', 'incomplete'], true)
                 && (! $retryFailed || ($retryBeforeAttemptId !== null && $previousAttemptId > $retryBeforeAttemptId))) {
                 $deferred++;
@@ -151,8 +161,32 @@ final class RunExperiments
                 throw new InvalidArgumentException('Research configuration changed during execution; restart with the intended frozen configuration.');
             }
             $question = $questions[$case['question_id']];
+            $recoverCase = $recover && in_array($case['status'], ['failed', 'incomplete'], true);
+            $output = null;
+            $timeout = null;
+            $tokenEvidence = null;
+            $recoverySeed = null;
+            if ($recoverCase) {
+                $previous = ThesisExperimentAttempt::query()->findOrFail($previousAttemptId)->details()['inference'];
+                $output = ($previous['completion']['stop_reason'] ?? null) === 'length'
+                    ? max($configuration['max_output_tokens'], min(4096, max(2048, ($previous['generation_options']['num_predict'] ?? 512) * 2)))
+                    : max($configuration['max_output_tokens'], $previous['generation_options']['num_predict'] ?? 512);
+                $timeout = max(1200, $configuration['inference']['timeout_seconds']);
+                if (($previous['completion']['stop_reason'] ?? null) === 'length'
+                    && ($previous['generation_options']['num_predict'] ?? 512) >= 2048) {
+                    $recoverySeed = ($previous['generation_options']['seed'] + 1) % 2147483647;
+                } elseif (isset($previous['generation_options']['repeat_last_n'])) {
+                    $recoverySeed = $previous['generation_options']['seed'];
+                }
+                if (is_int($previous['actual_metrics']['prompt_eval_count'] ?? null) && $previous['actual_metrics']['prompt_eval_count'] > 0) {
+                    $tokenEvidence = ['prompt_sha256' => $previous['prompt_hash'], 'prompt_eval_count' => $previous['actual_metrics']['prompt_eval_count']];
+                }
+                unset($previous);
+            }
             try {
-                $outcome = $this->inference->ask(...$question->inferenceArguments($case['method'], $case['model']));
+                $outcome = $this->inference->ask(...[...$question->inferenceArguments($case['method'], $case['model']),
+                    'lockWaitSeconds' => $recoverCase ? 60 : null, 'maxOutputTokens' => $output, 'timeoutSeconds' => $timeout,
+                    'recoveryTokenEvidence' => $tokenEvidence, 'recoverySeed' => $recoverySeed]);
                 $actualPromptHash = $outcome['prompt_hash'];
             } catch (OllamaInferenceException $error) {
                 $outcome = $error;
@@ -162,9 +196,13 @@ final class RunExperiments
                 throw new InvalidArgumentException('Prepared repository context changed during execution; stop and rebuild the experiment plan.');
             }
             // Only the insert is transactional. HTTP calls above never run in a runner transaction.
-            $record = $this->records->record($question, $outcome, (string) Str::uuid(), $case['repetition_index'], $modelProvenance,
-                ['experiment_key' => $experiment, 'case_key' => $case['case_key'], 'runner_version' => self::VERSION,
-                    'repetitions' => $repetitions, 'total_cases' => count($cases)]);
+            $execution = ['experiment_key' => $experiment, 'case_key' => $case['case_key'], 'runner_version' => self::VERSION,
+                'repetitions' => $repetitions, 'total_cases' => count($cases)];
+            if ($recoverCase) {
+                $execution['recovery'] = ['version' => $recoverySeed === null ? 'extended-limits-v1' : 'anti-repetition-v1',
+                    'previous_attempt_id' => $previousAttemptId];
+            }
+            $record = $this->records->record($question, $outcome, (string) Str::uuid(), $case['repetition_index'], $modelProvenance, $execution);
             $attempted++;
             $case['last_attempt_status'] = $record->status;
             $case['status'] = $case['status'] === 'successful' ? 'successful' : $record->status;

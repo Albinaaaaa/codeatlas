@@ -14,7 +14,7 @@ final class ExportResults
     /** @return array<string, mixed> */
     public function summaryReport(string $experiment, string $datasetPath, ?int $repetitions = null): array
     {
-        $entries = $this->entries($experiment);
+        $entries = $this->entries($experiment, summaryOnly: true);
 
         return $this->summary($experiment, $datasetPath, $entries, $repetitions, false);
     }
@@ -79,14 +79,27 @@ final class ExportResults
     }
 
     /** @return list<array{attempt: ThesisExperimentAttempt, details: array<string, mixed>, grade: ?ThesisAnswerEvaluation}> */
-    private function entries(string $experiment): array
+    private function entries(string $experiment, bool $summaryOnly = false): array
     {
-        $attempts = $this->evaluation->attempts($experiment);
+        $attempts = $this->evaluation->attempts($experiment, $summaryOnly ? ['id'] : ['*']);
         $grades = ThesisAnswerEvaluation::query()->whereIn('thesis_experiment_attempt_id', $attempts->modelKeys())
             ->get()->keyBy('thesis_experiment_attempt_id');
+        if ($summaryOnly) {
+            $attempts = ThesisExperimentAttempt::query()->whereIn('id', $attempts->modelKeys())->lazyById(5);
+        }
         $entries = [];
         foreach ($attempts as $attempt) {
-            $entries[] = ['attempt' => $attempt, 'details' => $attempt->details(), 'grade' => $grades->get($attempt->id)];
+            $details = $attempt->details();
+            if ($summaryOnly) {
+                // Summaries need provenance and metrics, not retained source contexts or ciphertext.
+                $details['inference'] = array_intersect_key($details['inference'], array_flip([
+                    'protocol_configuration', 'actual_metrics', 'timings_ms',
+                ]));
+                $attributes = $attempt->getRawOriginal();
+                unset($attributes['payload']);
+                $attempt->setRawAttributes($attributes, true);
+            }
+            $entries[] = ['attempt' => $attempt, 'details' => $details, 'grade' => $grades->get($attempt->id)];
         }
 
         return $entries;
@@ -115,6 +128,9 @@ final class ExportResults
             'total_duration_ns' => $inference['actual_metrics']['total_duration'], 'load_duration_ns' => $inference['actual_metrics']['load_duration'],
             'prompt_eval_duration_ns' => $inference['actual_metrics']['prompt_eval_duration'], 'eval_duration_ns' => $inference['actual_metrics']['eval_duration'],
             'inference_wall_ms' => $inference['timings_ms']['inference_wall'], 'end_to_end_ms' => $inference['timings_ms']['total_wall'],
+            'max_output_tokens' => $inference['generation_options']['num_predict'], 'timeout_seconds' => $inference['request']['timeout_seconds'],
+            'recovery' => isset($details['execution']['recovery']),
+            'recovery_previous_attempt_id' => $details['execution']['recovery']['previous_attempt_id'] ?? null,
             'completion_status' => $inference['completion']['status'], 'stop_reason' => $inference['completion']['stop_reason'],
             'error' => $inference['error']['message'] ?? null, 'answer' => $inference['answer'], 'rubric_version' => $grade?->rubric_version,
             'correctness' => $grade?->correctness, 'facts_covered' => $coverage === null ? null : count(array_filter($coverage)),
@@ -184,7 +200,7 @@ final class ExportResults
                     $group = ['model' => $model, 'method' => $method, 'category' => $category, 'expected_cases' => 0,
                         'successful_cases' => 0, 'failed_cases' => 0, 'incomplete_cases' => 0, 'missing_cases' => 0,
                         'successful_attempts' => 0, 'failed_attempts' => 0, 'incomplete_attempts' => 0, 'graded_attempts' => 0,
-                        'graded_cases' => 0, 'facts_covered' => 0, 'facts_total' => 0];
+                        'graded_cases' => 0, 'facts_covered' => 0, 'facts_total' => 0, 'recovered_cases' => 0, 'recovered_graded_cases' => 0];
                     $values = [];
                     foreach ($questions as $question) {
                         if ($category !== null && $question->evaluationData()['category'] !== $category) {
@@ -215,6 +231,12 @@ final class ExportResults
                                 continue;
                             }
                             $canonicalAttemptIds[] = $this->evaluation->identifier($chosen['attempt']);
+                            if (isset($chosen['details']['execution']['recovery'])) {
+                                $group['recovered_cases']++;
+                                $group['recovered_graded_cases'] += $chosen['grade'] === null ? 0 : 1;
+
+                                continue;
+                            }
                             $inference = $chosen['details']['inference'];
                             foreach (['prompt_eval_count', 'eval_count', 'total_duration', 'load_duration', 'prompt_eval_duration', 'eval_duration'] as $name) {
                                 $this->sample($values, $name, $inference['actual_metrics'][$name] ?? null);
@@ -249,7 +271,9 @@ final class ExportResults
         return ['format_version' => '1.0.0', 'experiment_id' => $experiment, 'dataset_sha256' => $dataset['dataset_sha256'],
             'protocol_version' => $configuration['protocol_version'], 'rubric_version' => ManualEvaluation::RUBRIC, 'repetitions' => $repetitions,
             'selection_rule' => 'earliest_successful_attempt_else_latest_attempt_per_question_model_method_repetition',
-            'metric_population' => 'canonical_successful_cases; correctness_and_coverage_only_manually_graded_canonical_cases',
+            'metric_population' => array_sum(array_column($groups, 'recovered_cases')) > 0
+                ? 'canonical_successful_cases_at_original_limits; extended_limit_recovery_cases_excluded; correctness_and_coverage_only_manually_graded_canonical_cases'
+                : 'canonical_successful_cases; correctness_and_coverage_only_manually_graded_canonical_cases',
             'model_provenance' => $modelObservations, 'groups' => $groups, 'canonical_attempt_ids' => $canonicalAttemptIds];
     }
 

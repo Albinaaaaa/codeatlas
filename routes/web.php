@@ -7,6 +7,7 @@ use App\Http\Controllers\LocaleController;
 use App\Http\Controllers\LocalProjectSourceController;
 use App\Http\Controllers\ProjectController;
 use App\Http\Controllers\ProjectScanController;
+use App\Http\Controllers\Research\AiEvaluationController;
 use App\Http\Controllers\Research\DatasetController;
 use App\Http\Controllers\Research\EvaluationController;
 use App\Http\Controllers\Research\EvidenceController;
@@ -56,6 +57,14 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::post('{experiment}/resume', [ExperimentController::class, 'resume'])->name('resume');
         Route::get('{experiment}/evaluation', [EvaluationController::class, 'show'])->name('evaluation');
         Route::post('{experiment}/evaluation', [EvaluationController::class, 'store'])->name('evaluation.store');
+        Route::get('{experiment}/ai-evaluation', [AiEvaluationController::class, 'index'])->name('ai.index');
+        Route::post('{experiment}/ai-evaluation', [AiEvaluationController::class, 'start'])->name('ai.start');
+        Route::post('{experiment}/ai-evaluation/{run}/pause', [AiEvaluationController::class, 'pause'])->name('ai.pause');
+        Route::post('{experiment}/ai-evaluation/{run}/resume', [AiEvaluationController::class, 'resume'])->name('ai.resume');
+        Route::post('{experiment}/ai-evaluation/{run}/sample', [AiEvaluationController::class, 'sample'])->name('ai.sample');
+        Route::post('{experiment}/ai-evaluation/{run}/reviews/{item}', [AiEvaluationController::class, 'review'])->name('ai.review');
+        Route::post('{experiment}/ai-evaluation/{run}/grades/{item}', [AiEvaluationController::class, 'storeAssisted'])->name('ai.assisted.store');
+        Route::get('{experiment}/ai-evaluation/{run}/export', [AiEvaluationController::class, 'export'])->name('ai.export');
         Route::get('{experiment}/results', [ResultsController::class, 'show'])->name('results');
         Route::post('{experiment}/exports', [ResultsController::class, 'export'])->name('exports.store');
         Route::get('{experiment}/exports/{bundle}/{file}', [ResultsController::class, 'download'])

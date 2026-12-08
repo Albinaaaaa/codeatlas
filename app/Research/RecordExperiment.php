@@ -16,7 +16,7 @@ final class RecordExperiment
     /**
      * @param  array<string, mixed>|OllamaInferenceException  $outcome
      * @param  array<string, mixed>  $modelProvenance
-     * @param  array{experiment_key: string, case_key: string, runner_version: string, repetitions: int, total_cases: int}|null  $execution
+     * @param  array{experiment_key: string, case_key: string, runner_version: string, repetitions: int, total_cases: int, recovery?: array{version: string, previous_attempt_id: int}}|null  $execution
      */
     public function record(#[\SensitiveParameter] DatasetQuestion $question, #[\SensitiveParameter] array|OllamaInferenceException $outcome,
         string $attemptId, int $repetitionIndex, array $modelProvenance = [], ?array $execution = null): ThesisExperimentAttempt

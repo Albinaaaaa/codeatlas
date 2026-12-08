@@ -10,6 +10,13 @@ class ResearchExperiment extends Model
     /** @var list<string> */
     protected $hidden = ['model_provenance', 'execution_identity'];
 
+    public function canResume(): bool
+    {
+        return in_array($this->status, ['partially_completed', 'interrupted'], true)
+            && ($this->pending_cases > 0 || $this->failed_cases > 0 || $this->incomplete_cases > 0)
+            && $this->getAttribute('results_unlocked_at') === null;
+    }
+
     /** @return BelongsTo<Project, $this> */
     public function project(): BelongsTo
     {

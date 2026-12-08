@@ -14,6 +14,12 @@ final class ManualEvaluation
 {
     public const RUBRIC = '1.0.0';
 
+    public const SCORES = [
+        0 => 'Incorrect: core conclusion is wrong or unsupported.',
+        1 => 'Partially correct: some supported content, but material omissions or errors.',
+        2 => 'Correct: covers required facts without material errors or unsupported claims.',
+    ];
+
     public function __construct(private readonly ResearchFiles $files) {}
 
     public function identifier(ThesisExperimentAttempt $attempt): string
@@ -26,14 +32,17 @@ final class ManualEvaluation
         return hash_hmac('sha256', 'thesis-blind:'.self::RUBRIC.':'.$attempt->attempt_id, $key);
     }
 
-    /** @return Collection<int, ThesisExperimentAttempt> */
-    public function attempts(string $experiment): Collection
+    /**
+     * @param  list<string>  $columns
+     * @return Collection<int, ThesisExperimentAttempt>
+     */
+    public function attempts(string $experiment, array $columns = ['*']): Collection
     {
         if (! preg_match('/\A[a-f0-9]{64}\z/', $experiment)) {
             throw new InvalidArgumentException('Experiment identifier must be a SHA-256 hash.');
         }
 
-        return ThesisExperimentAttempt::query()->where('experiment_key', $experiment)->orderBy('id')->get();
+        return ThesisExperimentAttempt::query()->where('experiment_key', $experiment)->orderBy('id')->get($columns);
     }
 
     /**
@@ -43,12 +52,12 @@ final class ManualEvaluation
     public function blindAnswers(string $experiment, int $seed, array $eligibleIds): array
     {
         $allowed = array_fill_keys($eligibleIds, true);
-        $attempts = $this->attempts($experiment)->where('status', 'successful')
+        $attempts = $this->attempts($experiment, ['id', 'attempt_id', 'status'])->where('status', 'successful')
             ->filter(fn (ThesisExperimentAttempt $attempt): bool => isset($allowed[$this->identifier($attempt)]));
         $grades = ThesisAnswerEvaluation::query()->whereIn('thesis_experiment_attempt_id', $attempts->modelKeys())->get()
             ->keyBy('thesis_experiment_attempt_id');
         $rows = [];
-        foreach ($attempts as $attempt) {
+        foreach (ThesisExperimentAttempt::query()->whereIn('id', $attempts->modelKeys())->lazyById(5) as $attempt) {
             $details = $attempt->details();
             $grade = $grades->get($attempt->id);
             $rows[] = ['evaluation_id' => $this->identifier($attempt), 'rubric_version' => self::RUBRIC,
@@ -74,10 +83,11 @@ final class ManualEvaluation
             || ! in_array($evaluationId, $eligibleIds, true)) {
             throw new InvalidArgumentException('Evaluation identifier or correctness score is invalid.');
         }
-        $attempt = $this->attempts($experiment)->first(fn (ThesisExperimentAttempt $candidate): bool => $candidate->status === 'successful' && hash_equals($this->identifier($candidate), $evaluationId));
+        $attempt = $this->attempts($experiment, ['id', 'attempt_id', 'status'])->first(fn (ThesisExperimentAttempt $candidate): bool => $candidate->status === 'successful' && hash_equals($this->identifier($candidate), $evaluationId));
         if ($attempt === null) {
             throw new InvalidArgumentException('Evaluation identifier is not an eligible successful answer.');
         }
+        $attempt = ThesisExperimentAttempt::query()->findOrFail($attempt->id);
         $facts = $attempt->details()['dataset_question']['required_facts'] ?? null;
         if (! is_array($facts) || $facts === [] || count($factCoverage) !== count($facts)
             || array_filter($factCoverage, fn (mixed $value): bool => ! is_bool($value)) !== [] || mb_strlen($notes) > 8000) {
@@ -110,7 +120,7 @@ final class ManualEvaluation
     /** @return array<string, mixed> */
     public function export(string $experiment, int $seed): array
     {
-        $attempts = $this->attempts($experiment);
+        $attempts = $this->attempts($experiment, ['id', 'attempt_id', 'status']);
         if ($attempts->isEmpty()) {
             throw new InvalidArgumentException('Experiment has no stored attempts.');
         }
@@ -122,11 +132,8 @@ final class ManualEvaluation
 
         return ['exported' => count($rows), 'excluded_non_successful' => $attempts->count() - count($rows),
             'files' => $this->files->write($experiment, 'grading', ['answers.jsonl' => $raw === '' ? '' : $raw."\n",
-                'rubric.json' => json_encode(['rubric_version' => self::RUBRIC, 'correctness' => [
-                    0 => 'Incorrect: core conclusion is wrong or unsupported.',
-                    1 => 'Partially correct: some supported content, but material omissions or errors.',
-                    2 => 'Correct: covers required facts without material errors or unsupported claims.',
-                ], 'fact_coverage' => 'One manual boolean judgment per required fact, in the supplied order.',
+                'rubric.json' => json_encode(['rubric_version' => self::RUBRIC, 'correctness' => self::SCORES,
+                    'fact_coverage' => 'One manual boolean judgment per required fact, in the supplied order.',
                     'notes' => 'Optional missing facts or unsupported claims. Scores are manual, not inferred from word overlap.'], ResearchFiles::JSON_FLAGS | JSON_PRETTY_PRINT)."\n"])];
     }
 

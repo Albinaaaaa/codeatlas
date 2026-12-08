@@ -197,6 +197,18 @@ return [
     */
 
     'defaults' => [
+        'supervisor-ai-evaluation' => [
+            'connection' => 'redis',
+            'queue' => ['ai-evaluation'],
+            'balance' => 'simple',
+            'maxProcesses' => (int) env('AI_JUDGE_CONCURRENCY', 1),
+            'maxTime' => 0,
+            'maxJobs' => 0,
+            'memory' => 256,
+            'tries' => 0,
+            'timeout' => 840,
+            'nice' => 0,
+        ],
         'supervisor-1' => [
             'connection' => 'redis',
             'queue' => ['indexing', 'default'],

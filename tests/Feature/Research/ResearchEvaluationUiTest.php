@@ -81,7 +81,7 @@ class ResearchEvaluationUiTest extends TestCase
         $experiment->refresh();
         $executionIdentity = (string) $experiment->getAttribute('execution_identity');
         $batchStates = [];
-        foreach ([1, 2, 3] as $batch) {
+        foreach (range(1, 9) as $batch) {
             (new RunResearchExperimentBatchJob($experiment->id, $executionIdentity, $batch))
                 ->handle(app(RunExperiments::class));
             $experiment->refresh();
@@ -95,8 +95,11 @@ class ResearchEvaluationUiTest extends TestCase
         $blindResponse = $this->inertiaGet($evaluationUrl)->assertOk();
         $blind = $blindResponse->json('props');
         $this->assertSame(9, $blind['progress']['eligible']);
+        $this->assertFalse($blind['locked']);
+        $this->assertStringEndsWith('/ai-evaluation', $blind['endpoints']['ai']);
         $this->assertCount(9, $blind['answers']);
-        $serializedBlind = json_encode($blind, JSON_THROW_ON_ERROR);
+        // Shared translation dictionaries contain generic method labels, not case identities.
+        $serializedBlind = json_encode(array_diff_key($blind, ['localization' => true]), JSON_THROW_ON_ERROR);
         foreach ([...config('thesis.models'), ...config('thesis.methods')] as $hidden) {
             $this->assertStringNotContainsString($hidden, $serializedBlind);
         }
@@ -110,7 +113,7 @@ class ResearchEvaluationUiTest extends TestCase
         $locked = $this->inertiaGet($resultsUrl)->assertOk()->json('props');
         $this->assertTrue($locked['locked']);
         $this->assertNull($locked['summary']);
-        $serializedLocked = json_encode($locked, JSON_THROW_ON_ERROR);
+        $serializedLocked = json_encode(array_diff_key($locked, ['localization' => true]), JSON_THROW_ON_ERROR);
         foreach ([...config('thesis.models'), ...config('thesis.methods')] as $hidden) {
             $this->assertStringNotContainsString($hidden, $serializedLocked);
         }

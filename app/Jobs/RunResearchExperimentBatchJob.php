@@ -32,10 +32,13 @@ class RunResearchExperimentBatchJob implements ShouldBeUnique, ShouldQueue
 
     public int $uniqueFor = 3000;
 
+    public bool $recover = false;
+
     public function __construct(public readonly int $experimentId, public readonly string $executionIdentity,
         public readonly int $batchNumber, public readonly bool $retryFailed = false,
-        public readonly ?int $retryBeforeAttemptId = null)
+        public readonly ?int $retryBeforeAttemptId = null, bool $recover = false)
     {
+        $this->recover = $recover;
         $this->onConnection('redis')->onQueue('research');
     }
 
@@ -46,6 +49,7 @@ class RunResearchExperimentBatchJob implements ShouldBeUnique, ShouldQueue
 
     public function handle(RunExperiments $runner): void
     {
+        $recover = $this->recover;
         $startedAt = microtime(true);
         $experiment = ResearchExperiment::query()->findOrFail($this->experimentId);
         $claimed = DB::transaction(function () use ($experiment): bool {
@@ -87,13 +91,13 @@ class RunResearchExperimentBatchJob implements ShouldBeUnique, ShouldQueue
             $result = $runner->run($disk->path($dataset->frozen_path), $experiment->repetitions,
                 limit: 1, resume: true, progress: function (): void {
                     $this->checkpoint();
-                }, stop: function () use ($startedAt): bool {
+                }, stop: function () use ($startedAt, $recover): bool {
                     if (! $this->currentQuery()->where('status', 'running')->exists()) {
                         return true;
                     }
-                    $httpTimeout = (int) config('thesis.inference.timeout_seconds');
+                    $httpTimeout = $recover ? max(1200, (int) config('thesis.inference.timeout_seconds')) : (int) config('thesis.inference.timeout_seconds');
                     $configuredWait = config('services.ollama.lock_wait_seconds');
-                    $lockWait = is_numeric($configuredWait) && (int) $configuredWait > 0 ? (int) $configuredWait : $httpTimeout + 60;
+                    $lockWait = $recover ? 60 : (is_numeric($configuredWait) && (int) $configuredWait > 0 ? (int) $configuredWait : $httpTimeout + 60);
                     if (microtime(true) - $startedAt + $lockWait + $httpTimeout + min(10, $httpTimeout) + 120 >= $this->timeout) {
                         throw new RuntimeException('Research planning exhausted the safe inference time budget.');
                     }
@@ -106,8 +110,8 @@ class RunResearchExperimentBatchJob implements ShouldBeUnique, ShouldQueue
                     if (! $this->checkpoint(['model_provenance' => $provenance])) {
                         throw new RuntimeException('Research batch execution is no longer current.');
                     }
-                }, retryBeforeAttemptId: $retryBeforeAttemptId);
-            DB::transaction(function () use ($result, $retryBeforeAttemptId): void {
+                }, retryBeforeAttemptId: $retryBeforeAttemptId, retryTruncated: false, recover: $recover);
+            DB::transaction(function () use ($result, $retryBeforeAttemptId, $recover): void {
                 $current = $this->currentQuery()->where('status', 'running')->lockForUpdate()->first();
                 if ($current === null) {
                     return;
@@ -119,7 +123,7 @@ class RunResearchExperimentBatchJob implements ShouldBeUnique, ShouldQueue
                     $next = $this->batchNumber + 1;
                     $current->forceFill(['batch_number' => $next, 'status' => 'queued'])->save();
                     self::dispatch($current->id, $this->executionIdentity, $next,
-                        retryFailed: $this->retryFailed, retryBeforeAttemptId: $retryBeforeAttemptId)->afterCommit();
+                        retryFailed: $this->retryFailed, retryBeforeAttemptId: $retryBeforeAttemptId, recover: $recover)->afterCommit();
                 } else {
                     $complete = $statistics['completed_cases'] === $current->total_cases && $result['model_provenance_verified'];
                     $current->forceFill(['status' => $complete ? 'completed' : 'partially_completed',

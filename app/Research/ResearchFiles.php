@@ -70,7 +70,7 @@ final class ResearchFiles
 
     private function assertIdentity(string $experiment, string $kind): void
     {
-        if (! preg_match('/\A[a-f0-9]{64}\z/', $experiment) || ! in_array($kind, ['grading', 'results'], true)) {
+        if (! preg_match('/\A[a-f0-9]{64}\z/', $experiment) || ! in_array($kind, ['grading', 'results', 'ai-evaluation'], true)) {
             throw new InvalidArgumentException('Invalid research export identity.');
         }
         $this->settings();
@@ -87,6 +87,10 @@ final class ResearchFiles
     /** @return list<string> */
     private function allowedFiles(string $kind): array
     {
+        if ($kind === 'ai-evaluation') {
+            return ['ai-evaluation.json'];
+        }
+
         return $kind === 'results'
             ? ['raw.json', 'raw.jsonl', 'attempts.csv', 'summary.json', 'summary.csv']
             : ['answers.jsonl', 'rubric.json'];

@@ -1,15 +1,18 @@
 import { Form, Head, Link, usePoll } from '@inertiajs/react';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import InputError from '@/components/input-error';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Spinner } from '@/components/ui/spinner';
 import { useTranslations } from '@/hooks/use-translations';
 import type { ResearchProject } from '@/types/research';
 
 type Experiment = {
     id: number;
     status: string;
+    can_resume: boolean;
     repetitions: number;
     total_cases: number;
     preparation_total: number;
@@ -36,6 +39,11 @@ type Props = {
         models: string[];
         methods: string[];
     } | null;
+    failure_summary: {
+        output_limit: number;
+        connection_or_timeout: number;
+        other: number;
+    };
     failures: {
         id: number;
         question_id: string;
@@ -57,6 +65,7 @@ export default function ExperimentShow({
     project,
     experiment,
     configuration,
+    failure_summary,
     failures,
     endpoints,
 }: Props) {
@@ -64,9 +73,19 @@ export default function ExperimentShow({
     const active = ['preparing', 'queued', 'running'].includes(
         experiment.status,
     );
+    const [now, setNow] = useState(Date.now);
+    useEffect(() => {
+        if (!active) {
+            return;
+        }
+
+        const timer = window.setInterval(() => setNow(Date.now()), 1000);
+
+        return () => window.clearInterval(timer);
+    }, [active]);
     const { start, stop } = usePoll(
         2500,
-        { only: ['experiment'] },
+        { only: ['experiment', 'failure_summary'] },
         { autoStart: false },
     );
     useEffect(() => {
@@ -79,17 +98,16 @@ export default function ExperimentShow({
         return () => stop();
     }, [active, start, stop]);
     const progress = experiment.total_cases
-        ? Math.round(
-              ((experiment.completed_cases +
-                  experiment.failed_cases +
-                  experiment.incomplete_cases) /
-                  experiment.total_cases) *
-                  100,
+        ? Math.floor(
+              (experiment.completed_cases / experiment.total_cases) * 100,
           )
         : 0;
-    const resumable = ['partially_completed', 'interrupted'].includes(
-        experiment.status,
-    );
+    const lastActivity = experiment.heartbeat_at
+        ? Date.parse(experiment.heartbeat_at)
+        : NaN;
+    const activityAge = Number.isFinite(lastActivity)
+        ? Math.max(0, Math.floor((now - lastActivity) / 1000))
+        : null;
 
     return (
         <>
@@ -141,13 +159,40 @@ export default function ExperimentShow({
                         </AlertDescription>
                     </Alert>
                 )}
-                {experiment.status === 'queued' && (
+                {failure_summary.output_limit > 0 && (
                     <Alert>
                         <AlertDescription>
-                            {t('research.experiment_waiting_for_worker')}
+                            {t('research.output_limit_help', {
+                                count: failure_summary.output_limit,
+                            })}
                         </AlertDescription>
                     </Alert>
                 )}
+                {failure_summary.connection_or_timeout > 0 && (
+                    <Alert>
+                        <AlertDescription>
+                            {t('research.timeout_help', {
+                                count: failure_summary.connection_or_timeout,
+                            })}
+                        </AlertDescription>
+                    </Alert>
+                )}
+                {!active &&
+                    experiment.pending_cases === 0 &&
+                    experiment.completed_cases > 0 &&
+                    (experiment.failed_cases > 0 ||
+                        experiment.incomplete_cases > 0) && (
+                        <Alert>
+                            <AlertDescription className="space-y-2">
+                                <p>{t('research.partial_evaluation_help')}</p>
+                                <Button variant="outline" asChild>
+                                    <Link href={endpoints.evaluation}>
+                                        {t('research.evaluation')}
+                                    </Link>
+                                </Button>
+                            </AlertDescription>
+                        </Alert>
+                    )}
                 <p className="max-w-3xl text-xs text-muted-foreground">
                     {t('research.experiment_help')}
                 </p>
@@ -158,7 +203,52 @@ export default function ExperimentShow({
                         </CardTitle>
                     </CardHeader>
                     <CardContent className="min-w-0 space-y-4">
-                        <div className="h-2 overflow-hidden rounded-full bg-muted">
+                        {active && (
+                            <div className="space-y-2 rounded-lg border bg-muted/30 p-4">
+                                <div
+                                    role="status"
+                                    className="flex items-center gap-2 text-sm font-medium"
+                                >
+                                    <Spinner
+                                        aria-hidden="true"
+                                        className="shrink-0 text-primary motion-reduce:animate-none"
+                                    />
+                                    <p>
+                                        {t(
+                                            'research.activity_' +
+                                                experiment.status,
+                                        )}
+                                    </p>
+                                </div>
+                                <p className="text-sm text-muted-foreground">
+                                    {t(
+                                        experiment.status === 'queued'
+                                            ? 'research.experiment_waiting_for_worker'
+                                            : 'research.activity_' +
+                                                  experiment.status +
+                                                  '_help',
+                                    )}
+                                </p>
+                                {activityAge !== null && (
+                                    <p className="text-xs text-muted-foreground">
+                                        {t('research.activity_updated_ago', {
+                                            minutes: Math.floor(
+                                                activityAge / 60,
+                                            ),
+                                            seconds: activityAge % 60,
+                                        })}
+                                    </p>
+                                )}
+                            </div>
+                        )}
+                        <div
+                            role="progressbar"
+                            aria-label={t('research.experiment_progress')}
+                            aria-valuemin={0}
+                            aria-valuemax={experiment.total_cases || 1}
+                            aria-valuenow={experiment.completed_cases}
+                            className="h-2 overflow-hidden rounded-full bg-muted"
+                        >
                             <div
                                 className="h-full bg-primary transition-all"
                                 style={{ width: `${progress}%` }}
@@ -167,6 +257,9 @@ export default function ExperimentShow({
                         <p className="text-sm">
                             {experiment.completed_cases} /{' '}
                             {experiment.total_cases} · {progress}%
+                        </p>
+                        <p className="text-sm text-muted-foreground">
+                            {t('research.experiment_progress_help')}
                         </p>
                         {experiment.status === 'preparing' && (
                             <p className="text-sm text-muted-foreground">
@@ -201,22 +294,60 @@ export default function ExperimentShow({
                         </p>
                         {experiment.status === 'ready' && (
                             <Form action={endpoints.start} method="post">
-                                {({ processing }) => (
-                                    <Button disabled={processing}>
-                                        {t('research.start_experiment')}
-                                    </Button>
+                                {({ processing, errors }) => (
+                                    <>
+                                        <Button disabled={processing}>
+                                            {t('research.start_experiment')}
+                                        </Button>
+                                        <InputError
+                                            message={errors.experiment}
+                                        />
+                                    </>
                                 )}
                             </Form>
                         )}
-                        {resumable && (
+                        {experiment.can_resume && (
                             <Form action={endpoints.resume} method="post">
-                                {({ processing }) => (
-                                    <Button disabled={processing}>
-                                        {t('research.resume_experiment')}
-                                    </Button>
+                                {({ processing, errors }) => (
+                                    <>
+                                        <Button disabled={processing}>
+                                            {t('research.resume_experiment')}
+                                        </Button>
+                                        <InputError
+                                            message={errors.experiment}
+                                        />
+                                    </>
                                 )}
                             </Form>
                         )}
+                        {experiment.can_resume &&
+                            (experiment.failed_cases > 0 ||
+                                experiment.incomplete_cases > 0) && (
+                                <Form action={endpoints.resume} method="post">
+                                    {({ processing, errors }) => (
+                                        <div className="space-y-2">
+                                            <input
+                                                type="hidden"
+                                                name="recover"
+                                                value="1"
+                                            />
+                                            <Button disabled={processing}>
+                                                {t(
+                                                    'research.recover_remaining',
+                                                )}
+                                            </Button>
+                                            <p className="max-w-3xl text-xs text-muted-foreground">
+                                                {t(
+                                                    'research.recover_remaining_help',
+                                                )}
+                                            </p>
+                                            <InputError
+                                                message={errors.experiment}
+                                            />
+                                        </div>
+                                    )}
+                                </Form>
+                            )}
                     </CardContent>
                 </Card>
                 {failures.length > 0 && (

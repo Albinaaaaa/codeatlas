@@ -33,6 +33,7 @@ class EvaluationController extends Controller
             'experiment' => ['id' => $experiment->id, 'status' => $experiment->status],
             'locked' => $state['locked'], 'progress' => $state['progress'], 'answers' => $state['answers'], 'safe_error' => $safeError,
             'endpoints' => ['store' => route('projects.research.experiments.evaluation.store', [$project, $experiment]),
+                'ai' => route('projects.research.experiments.ai.index', [$project, $experiment]),
                 'results' => route('projects.research.experiments.results', [$project, $experiment])],
         ]);
     }

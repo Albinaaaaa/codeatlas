@@ -112,6 +112,38 @@ class EvaluationExportTest extends TestCase
         }
     }
 
+    public function test_summary_and_blind_answers_do_not_retain_large_context_payloads(): void
+    {
+        $fixture = $this->researchFixture();
+        $this->fakeOllama();
+        $report = app(RunExperiments::class)->run($fixture['path'], 2);
+        $results = app(ExportResults::class);
+        $evaluation = app(ManualEvaluation::class);
+        $expected = $results->summaryReport($report['experiment_id'], $fixture['path'], 2);
+        $expectedAnswers = $evaluation->blindAnswers($report['experiment_id'], 42, $expected['canonical_attempt_ids']);
+        $ids = ThesisExperimentAttempt::query()->pluck('id');
+        foreach ($ids as $id) {
+            $attempt = ThesisExperimentAttempt::query()->findOrFail($id);
+            $details = $attempt->details();
+            $details['inference']['selected_context'][0]['content'] = str_repeat('large source context ', 100000);
+            $attempt->forceFill(['payload' => $details])->save();
+        }
+        unset($attempt, $details);
+        gc_collect_cycles();
+        memory_reset_peak_usage();
+        $baseline = memory_get_usage(true);
+
+        $summary = $results->summaryReport($report['experiment_id'], $fixture['path'], 2);
+        $answers = $evaluation->blindAnswers($report['experiment_id'], 42, $summary['canonical_attempt_ids']);
+
+        $this->assertSame($expected, $summary);
+        $this->assertSame($expectedAnswers, $answers);
+        $this->assertLessThan(64 * 1024 * 1024, memory_get_peak_usage(true) - $baseline,
+            'Summary and evaluation must not retain every encrypted or decrypted source context.');
+        $this->assertSame(['saved' => true, 'already_present' => false], $evaluation->save($report['experiment_id'],
+            $summary['canonical_attempt_ids'], $answers[0]['evaluation_id'], 2, [true], 1));
+    }
+
     public function test_invalid_grades_duplicate_ids_and_conflicts_are_atomic_and_never_overwrite(): void
     {
         $fixture = $this->researchFixture();

@@ -36,7 +36,7 @@ type Props = {
     progress: Progress;
     answers: Answer[];
     safe_error: string | null;
-    endpoints: { store: string; results: string };
+    endpoints: { store: string; results: string; ai: string };
 };
 
 export default function EvaluateExperiment({
@@ -82,6 +82,21 @@ export default function EvaluateExperiment({
                 <p className="max-w-3xl text-sm text-muted-foreground">
                     {t('research.evaluation_help')}
                 </p>
+                <Card>
+                    <CardHeader>
+                        <CardTitle>{t('research.ai_evaluation')}</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                        <p className="text-sm text-muted-foreground">
+                            {t('research.ai_separate_help')}
+                        </p>
+                        <Button variant="outline" asChild>
+                            <Link href={endpoints.ai}>
+                                {t('research.ai_open')}
+                            </Link>
+                        </Button>
+                    </CardContent>
+                </Card>
                 <Card>
                     <CardHeader>
                         <CardTitle>

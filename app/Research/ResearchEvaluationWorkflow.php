@@ -16,11 +16,11 @@ final class ResearchEvaluationWorkflow
     /** @return array{progress: array<string, mixed>, answers: list<array<string, mixed>>, summary: ?array<string, mixed>, locked: bool} */
     public function evaluationPage(ResearchExperiment $experiment): array
     {
-        $state = $this->state($experiment);
+        $state = $this->state($experiment, includeAnswers: true);
         $canReview = $this->settled($experiment) && $experiment->getAttribute('results_unlocked_at') === null;
 
         return [...$state, 'answers' => $canReview ? $state['answers'] : [],
-            'locked' => ! $canReview || $state['progress']['evaluated'] < $state['progress']['eligible']];
+            'locked' => ! $canReview];
     }
 
     /** @return array{progress: array<string, mixed>, answers: list<array<string, mixed>>, summary: ?array<string, mixed>, locked: bool} */
@@ -97,7 +97,7 @@ final class ResearchEvaluationWorkflow
     }
 
     /** @return array{progress: array<string, mixed>, answers: list<array<string, mixed>>, summary: ?array<string, mixed>, locked: bool} */
-    private function state(ResearchExperiment $experiment): array
+    private function state(ResearchExperiment $experiment, bool $includeAnswers = false): array
     {
         $empty = ['expected' => $experiment->total_cases, 'successful' => $experiment->completed_cases,
             'failed' => $experiment->failed_cases, 'incomplete' => $experiment->incomplete_cases,
@@ -118,9 +118,9 @@ final class ResearchEvaluationWorkflow
             'pending' => $experiment->pending_cases,
             'eligible' => count($summary['canonical_attempt_ids']),
         ];
-        $seed = (int) hexdec(substr($identity, 0, 7));
-        $answers = $this->evaluation->blindAnswers($identity, $seed, $summary['canonical_attempt_ids']);
-        $progress['evaluated'] = count(array_filter($answers, fn (array $answer): bool => $answer['correctness'] !== null));
+        $progress['evaluated'] = ThesisAnswerEvaluation::query()->whereIn('evaluation_id', $summary['canonical_attempt_ids'])->count();
+        $answers = $includeAnswers
+            ? $this->evaluation->blindAnswers($identity, (int) hexdec(substr($identity, 0, 7)), $summary['canonical_attempt_ids']) : [];
         $settled = $this->settled($experiment);
 
         return ['progress' => $progress, 'answers' => $answers, 'summary' => $summary,
