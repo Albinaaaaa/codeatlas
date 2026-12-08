@@ -280,7 +280,16 @@ function RepositoryScanPanel({
                     <dt className="font-medium">Stages</dt>
                     <dd className="flex flex-wrap gap-2 text-muted-foreground">
                         {scan.steps.map((step) => (
-                            <Badge key={step.name} variant={step.status === 'completed' ? 'default' : step.status === 'failed' ? 'destructive' : 'secondary'}>
+                            <Badge
+                                key={step.name}
+                                variant={
+                                    step.status === 'completed'
+                                        ? 'default'
+                                        : step.status === 'failed'
+                                          ? 'destructive'
+                                          : 'secondary'
+                                }
+                            >
                                 {step.name}: {step.status}
                             </Badge>
                         ))}

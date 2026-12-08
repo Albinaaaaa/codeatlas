@@ -36,8 +36,8 @@ export default function EvidenceViewer({
             });
 
             if (!response.ok) {
-throw new Error('Evidence request failed');
-}
+                throw new Error('Evidence request failed');
+            }
 
             const data: unknown = await response.json();
 
@@ -54,8 +54,8 @@ throw new Error('Evidence request failed');
                 !('end_line' in data) ||
                 typeof data.end_line !== 'number'
             ) {
-throw new Error('Invalid evidence response');
-}
+                throw new Error('Invalid evidence response');
+            }
 
             setSource({
                 path: data.path,
@@ -91,7 +91,7 @@ throw new Error('Invalid evidence response');
             )}
             {!disabled && source && (
                 <div className="overflow-x-auto rounded-md border bg-muted/30 p-3">
-                    <p className="mb-2 break-all font-mono text-xs text-muted-foreground">
+                    <p className="mb-2 font-mono text-xs break-all text-muted-foreground">
                         {source.path}:{source.start_line}–{source.end_line}
                     </p>
                     <pre className="text-xs leading-6">
