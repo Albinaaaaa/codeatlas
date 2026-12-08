@@ -36,7 +36,7 @@ AI is used only to retrieve, explain, summarize, and reason over verified projec
 
 ### Backend
 
-- PHP
+- PHP 8.4.1+ (CI and Docker use PHP 8.4)
 - Laravel 13
 - PostgreSQL
 - pgvector
