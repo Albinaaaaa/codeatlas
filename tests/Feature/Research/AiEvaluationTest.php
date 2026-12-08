@@ -337,10 +337,18 @@ class AiEvaluationTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_analysis_export_joins_exact_answers_without_multiplying_histories_or_reviews(): void
+    #[DataProvider('analysisExportQuestions')]
+    public function test_analysis_export_joins_exact_answers_without_multiplying_histories_or_reviews(string $questionId, string $expectedCategory): void
     {
         $experiment = $this->experiment(questions: 2);
-        $failure = ThesisExperimentAttempt::query()->firstOrFail();
+        $failure = ThesisExperimentAttempt::query()
+            ->where('project_id', $experiment->project_id)
+            ->where('experiment_key', $experiment->experiment_identity)
+            ->where('question_id', $questionId)
+            ->where('requested_model', 'qwen2.5-coder:1.5b')
+            ->where('method', 'baseline')
+            ->where('repetition_index', 1)
+            ->sole();
         $details = $failure->details();
         $success = $failure->replicate();
         $success->attempt_id = (string) Str::uuid();
@@ -387,8 +395,8 @@ class AiEvaluationTest extends TestCase
         }
         $row = collect($json['items'])->firstWhere('answer_id', $success->attempt_id);
         $this->assertSame($success->id, $row['analysis']['canonical_attempt_id']);
-        $this->assertSame($success->question_id, $row['analysis']['question_id']);
-        $this->assertSame('single_component', $row['analysis']['question_category']);
+        $this->assertSame($questionId, $row['analysis']['question_id']);
+        $this->assertSame($expectedCategory, $row['analysis']['question_category']);
         $this->assertSame('successful', $row['analysis']['canonical_status']);
         $this->assertTrue($row['human_validated']);
         $this->assertSame(2, $row['analysis']['attempt_count']);
@@ -428,6 +436,15 @@ class AiEvaluationTest extends TestCase
         $this->assertSame($before, AiEvaluation::query()->orderBy('id')->get()->map(fn ($item) => $item->getRawOriginal())->all());
         Http::assertNothingSent();
         Queue::assertNothingPushed();
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function analysisExportQuestions(): array
+    {
+        return [
+            'question-1' => ['question-1', 'single_component'],
+            'question-2' => ['question-2', 'cross_file'],
+        ];
     }
 
     public function test_browser_grades_reject_foreign_campaign_and_changed_frozen_data(): void
