@@ -2,6 +2,7 @@
 
 return [
     'ask' => [
+        'advanced_settings' => 'Advanced settings',
         'title' => 'Ask CodeAtlas', 'description' => 'Ask a question about the indexed source code in :project.',
         'help' => 'CodeAtlas retrieves source fragments deterministically and uses the selected local Qwen model to generate an answer. Review the cited fragments; they are context, not proof.',
         'back_to_project' => 'Project overview', 'new_question' => 'Ask a question', 'revision' => 'Indexed revision',

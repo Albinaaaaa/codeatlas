@@ -19,6 +19,8 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
+use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Concerns\ResearchFixture;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
@@ -59,6 +61,7 @@ class RepositoryQuestionTest extends TestCase
 
         $this->actingAs($owner)->getJson('/projects/'.$project->id.'/ask/'.$question->public_id)
             ->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('answer', 'A generated answer.')
+            ->assertJsonPath('retrieval_method', 'baseline')
             ->assertJsonPath('metrics.actual_input_tokens', 123)->assertJsonPath('metrics.actual_output_tokens', 25)
             ->assertJsonPath('metrics.inference_duration_ns', 456000000)
             ->assertJsonMissingPath('prompt')->assertJsonMissingPath('source_context');
@@ -104,6 +107,153 @@ class RepositoryQuestionTest extends TestCase
             ->assertUnprocessable();
     }
 
+    public function test_omitted_retrieval_method_uses_the_product_default(): void
+    {
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+        $payload = $this->payload($fixture['revision']->id);
+        unset($payload['retrieval_method']);
+
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $payload)
+            ->assertAccepted()->assertJsonPath('retrieval_method', 'keyword');
+
+        $this->assertSame('keyword', RepositoryQuestion::query()->sole()->retrieval_method);
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 1);
+        Http::assertNothingSent();
+    }
+
+    #[DataProvider('supportedRetrievalMethods')]
+    public function test_explicit_supported_retrieval_methods_are_preserved(string $method): void
+    {
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', [
+            ...$this->payload($fixture['revision']->id), 'retrieval_method' => $method,
+        ])->assertAccepted()->assertJsonPath('retrieval_method', $method);
+
+        $this->assertSame($method, RepositoryQuestion::query()->sole()->retrieval_method);
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 1);
+        Http::assertNothingSent();
+    }
+
+    /** @return array<string, array{string}> */
+    public static function supportedRetrievalMethods(): array
+    {
+        return [
+            'baseline' => ['baseline'],
+            'keyword' => ['keyword'],
+            'structure aware' => ['structure_aware'],
+        ];
+    }
+
+    #[DataProvider('invalidRetrievalMethods')]
+    public function test_explicit_invalid_retrieval_methods_are_rejected(?string $method): void
+    {
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', [
+            ...$this->payload($fixture['revision']->id), 'retrieval_method' => $method,
+        ])->assertUnprocessable()->assertJsonValidationErrors('retrieval_method');
+
+        $this->assertDatabaseCount('repository_questions', 0);
+        Queue::assertNothingPushed();
+        Http::assertNothingSent();
+    }
+
+    /** @return array<string, array{?string}> */
+    public static function invalidRetrievalMethods(): array
+    {
+        return [
+            'unsupported' => ['vector'],
+            'null' => [null],
+            'blank' => [''],
+            'whitespace' => ['   '],
+        ];
+    }
+
+    #[DataProvider('defaultRequestOrders')]
+    public function test_omitted_and_explicit_default_methods_share_idempotency_semantics(bool $explicitFirst): void
+    {
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+        $explicit = [...$this->payload($fixture['revision']->id), 'retrieval_method' => 'keyword'];
+        $omitted = $explicit;
+        unset($omitted['retrieval_method']);
+        [$first, $retry] = $explicitFirst ? [$explicit, $omitted] : [$omitted, $explicit];
+
+        $response = $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $first)
+            ->assertAccepted()->assertJsonPath('retrieval_method', 'keyword');
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $retry)
+            ->assertAccepted()->assertJsonPath('id', $response->json('id'))->assertJsonPath('retrieval_method', 'keyword');
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', [...$explicit, 'retrieval_method' => 'baseline'])
+            ->assertConflict();
+
+        $this->assertDatabaseCount('repository_questions', 1);
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 1);
+        Http::assertNothingSent();
+    }
+
+    /** @return array<string, array{bool}> */
+    public static function defaultRequestOrders(): array
+    {
+        return ['omitted first' => [false], 'explicit first' => [true]];
+    }
+
+    public function test_configured_product_default_is_used_by_the_page_and_new_requests(): void
+    {
+        config(['codeatlas.ask.default_retrieval_method' => 'structure_aware', 'inertia.ssr.enabled' => false]);
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+        $payload = $this->payload($fixture['revision']->id);
+        unset($payload['retrieval_method']);
+
+        $this->actingAs($project->owner)->get('/projects/'.$project->id.'/ask')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('configuration.default_retrieval_method', 'structure_aware'));
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $payload)
+            ->assertAccepted()->assertJsonPath('retrieval_method', 'structure_aware');
+
+        $this->assertSame('structure_aware', RepositoryQuestion::query()->sole()->retrieval_method);
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_unsupported_product_default_cannot_queue_a_question(): void
+    {
+        config(['codeatlas.ask.default_retrieval_method' => 'vector']);
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+        $payload = $this->payload($fixture['revision']->id);
+        unset($payload['retrieval_method']);
+
+        $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('retrieval_method');
+
+        $this->assertDatabaseCount('repository_questions', 0);
+        Queue::assertNothingPushed();
+        Http::assertNothingSent();
+    }
+
+    public function test_ask_page_rejects_an_unsupported_product_default(): void
+    {
+        config(['codeatlas.ask.default_retrieval_method' => 'vector']);
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        $this->withoutExceptionHandling();
+        $this->expectException(LogicException::class);
+        $this->expectExceptionMessage('The Ask CodeAtlas default retrieval method must be supported.');
+
+        $this->actingAs($project->owner)->get('/projects/'.$project->id.'/ask');
+    }
+
     public function test_model_question_length_and_retrieval_method_are_validated_server_side(): void
     {
         $fixture = $this->researchFixture();
@@ -145,7 +295,7 @@ class RepositoryQuestionTest extends TestCase
 
     public function test_ask_page_is_project_authorized_and_receives_backend_configuration(): void
     {
-        config(['inertia.ssr.enabled' => false]);
+        config(['inertia.ssr.enabled' => false, 'thesis.methods' => ['structure_aware', 'baseline', 'keyword']]);
         $fixture = $this->researchFixture();
         $project = $fixture['revision']->project;
 
@@ -157,6 +307,7 @@ class RepositoryQuestionTest extends TestCase
                 ->where('project.id', $project->id)
                 ->where('configuration.models', config('thesis.models'))
                 ->where('configuration.methods', config('thesis.methods'))
+                ->where('configuration.default_retrieval_method', 'keyword')
                 ->has('endpoints.history')
                 ->has('endpoints.store')
                 ->has('endpoints.detail'));

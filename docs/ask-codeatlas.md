@@ -2,6 +2,14 @@
 
 Ask CodeAtlas stores one private question per request and runs inference in the `ask` Horizon queue. Questions, answers, and selected source fragments are encrypted in the database. The API returns only relative source paths, line ranges, retrieval metadata, and actual metrics; it never returns the internal prompt.
 
+## Product retrieval default
+
+Ask CodeAtlas uses `codeatlas.ask.default_retrieval_method`, which defaults to `keyword`. This product choice is independent of the ordering of `thesis.methods`; the supported methods and their existing order are unchanged. The configured default must be supported: an invalid configuration is rejected rather than silently falling back to Baseline.
+
+The question form starts with **Advanced settings** collapsed. Revision and model selection remain available, and a question can be submitted without opening advanced settings. Expand it to override retrieval with Baseline, Keyword, or Structure-aware. A retrieval validation error automatically opens the section and is shown beside the selector.
+
+API requests that omit `retrieval_method` resolve it to the configured default before validation and idempotency hashing. Explicit supported methods are retained; explicit null, blank, and unsupported values are rejected. Omitting the method and explicitly sending the default with the same idempotency key reuse the same question. Retry submissions retain their original payload; opening saved history does not submit another inference request or change its recorded retrieval method.
+
 ## Inference scheduling
 
 `OllamaInference::ask` takes the shared `codeatlas:ollama-inference` cache lock before contacting Ollama. Research runs and the existing CLI command call the same service, so they cannot generate in parallel with Ask CodeAtlas. Context preparation occurs before the lock, and lock wait is removed from measured wall time. Research can wait up to the Ollama timeout plus a safety margin for an active Ask generation; the Ask queue waits 15 seconds per attempt by default (`OLLAMA_INTERACTIVE_LOCK_WAIT_SECONDS`) and retries contention at most eight times. The lock expires after the configured Ollama timeout plus a safety margin. `OLLAMA_LOCK_STORE` selects the shared cache store and defaults to `CACHE_STORE` (or Redis when unset); all web and queue workers must use the same shared store.

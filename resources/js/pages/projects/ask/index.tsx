@@ -46,7 +46,11 @@ type Detail = HistoryQuestion & {
 };
 type Props = {
     project: ResearchProject;
-    configuration: { models: string[]; methods: string[] };
+    configuration: {
+        models: string[];
+        methods: string[];
+        default_retrieval_method: string;
+    };
     endpoints: { history: string; store: string; detail: string };
 };
 type HistoryResponse = { revisions: Revision[]; questions: HistoryQuestion[] };
@@ -82,7 +86,9 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
     const [history, setHistory] = useState<HistoryQuestion[]>([]);
     const [revisionId, setRevisionId] = useState('');
     const [model, setModel] = useState(configuration.models[0] ?? '');
-    const [method, setMethod] = useState(configuration.methods[0] ?? '');
+    const [method, setMethod] = useState(
+        configuration.default_retrieval_method,
+    );
     const [question, setQuestion] = useState('');
     const [detail, setDetail] = useState<Detail | null>(null);
     const [loadingHistory, setLoadingHistory] = useState(true);
@@ -95,6 +101,7 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
     );
     const [retryAvailable, setRetryAvailable] = useState(false);
     const keyRef = useRef<string | null>(null);
+    const advancedSettingsRef = useRef<HTMLDetailsElement>(null);
     const payloadRef = useRef<{
         revision_id: number;
         question: string;
@@ -363,6 +370,13 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                 setRetryAvailable(false);
                 setFieldErrors(failure.errors ?? {});
 
+                if (
+                    failure.errors?.retrieval_method?.[0] &&
+                    advancedSettingsRef.current
+                ) {
+                    advancedSettingsRef.current.open = true;
+                }
+
                 if (failure.errors?.question?.[0]) {
                     setQuestionError(failure.errors.question[0]);
                 }
@@ -541,51 +555,66 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                                                 message={fieldErrors.model?.[0]}
                                             />
                                         </div>
-                                        <div className="space-y-2">
-                                            <Label htmlFor="method">
-                                                {t('ask.retrieval')}
-                                            </Label>
-                                            <select
-                                                id="method"
-                                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                                                value={method}
-                                                onChange={(event) => {
-                                                    setMethod(
-                                                        event.target.value,
-                                                    );
+                                        <details
+                                            ref={advancedSettingsRef}
+                                            className="rounded-md border p-3"
+                                        >
+                                            <summary className="cursor-pointer text-sm font-medium">
+                                                {t('ask.advanced_settings')}
+                                            </summary>
+                                            <div className="mt-4 space-y-2">
+                                                <Label htmlFor="method">
+                                                    {t('ask.retrieval')}
+                                                </Label>
+                                                <select
+                                                    id="method"
+                                                    aria-invalid={Boolean(
+                                                        fieldErrors
+                                                            .retrieval_method?.[0],
+                                                    )}
+                                                    aria-describedby="retrieval-method-error"
+                                                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                                    value={method}
+                                                    onChange={(event) => {
+                                                        setMethod(
+                                                            event.target.value,
+                                                        );
 
-                                                    setFieldErrors(
-                                                        (errors) => ({
-                                                            ...errors,
-                                                            retrieval_method:
-                                                                [],
-                                                        }),
-                                                    );
-                                                }}
-                                                disabled={
-                                                    submitting || retryAvailable
-                                                }
-                                            >
-                                                {configuration.methods.map(
-                                                    (item) => (
-                                                        <option
-                                                            key={item}
-                                                            value={item}
-                                                        >
-                                                            {t(
-                                                                `ask.methods.${item}`,
-                                                            )}
-                                                        </option>
-                                                    ),
-                                                )}
-                                            </select>
-                                            <InputError
-                                                message={
-                                                    fieldErrors
-                                                        .retrieval_method?.[0]
-                                                }
-                                            />
-                                        </div>
+                                                        setFieldErrors(
+                                                            (errors) => ({
+                                                                ...errors,
+                                                                retrieval_method:
+                                                                    [],
+                                                            }),
+                                                        );
+                                                    }}
+                                                    disabled={
+                                                        submitting ||
+                                                        retryAvailable
+                                                    }
+                                                >
+                                                    {configuration.methods.map(
+                                                        (item) => (
+                                                            <option
+                                                                key={item}
+                                                                value={item}
+                                                            >
+                                                                {t(
+                                                                    `ask.methods.${item}`,
+                                                                )}
+                                                            </option>
+                                                        ),
+                                                    )}
+                                                </select>
+                                                <InputError
+                                                    id="retrieval-method-error"
+                                                    message={
+                                                        fieldErrors
+                                                            .retrieval_method?.[0]
+                                                    }
+                                                />
+                                            </div>
+                                        </details>
                                         <div className="space-y-2">
                                             <Label htmlFor="question">
                                                 {t('ask.question')}

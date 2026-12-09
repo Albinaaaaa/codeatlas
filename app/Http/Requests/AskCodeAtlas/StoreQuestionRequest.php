@@ -13,6 +13,13 @@ class StoreQuestionRequest extends FormRequest
         return true;
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->missing('retrieval_method')) {
+            $this->merge(['retrieval_method' => config('codeatlas.ask.default_retrieval_method')]);
+        }
+    }
+
     /** @return array<string, mixed> */
     public function rules(): array
     {
