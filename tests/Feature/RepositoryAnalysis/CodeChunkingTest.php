@@ -4,6 +4,7 @@ namespace Tests\Feature\RepositoryAnalysis;
 
 use App\CodeChunking\BuildRevisionChunks;
 use App\CodeChunking\PhpCodeChunker;
+use App\ContextBuilding\BuildContext;
 use App\Models\CodeChunk;
 use App\Models\IndexRun;
 use App\Models\Project;
@@ -12,7 +13,10 @@ use App\Models\User;
 use App\PhpAnalysis\PhpRevisionAnalyzer;
 use App\RepositoryScanning\RepositoryInventoryScanner;
 use App\RepositoryScanning\ResolvedRepositorySnapshot;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
 
@@ -60,7 +64,10 @@ class CodeChunkingTest extends TestCase
         $this->assertSame(['files' => 1, 'chunks' => 7, 'created' => 0, 'updated' => 0], $builder->handle($revision->id));
         $this->assertSame($before, CodeChunk::query()->orderBy('chunk_index')->get()->toArray());
         $ids = array_column(array_column($before, 'metadata'), 'stable_id');
+        $symbolIds = DB::table('code_symbols')->where('project_revision_id', $revision->id)->pluck('id')->all();
+        DB::table('code_symbols')->where('project_revision_id', $revision->id)->delete();
         app(PhpRevisionAnalyzer::class)->analyze($revision, $root);
+        $this->assertNotSame($symbolIds, DB::table('code_symbols')->where('project_revision_id', $revision->id)->pluck('id')->all());
         $builder->handle($revision->id);
         $this->assertSame($ids, CodeChunk::query()->orderBy('chunk_index')->get()->pluck('metadata.stable_id')->all());
     }
@@ -84,6 +91,177 @@ class CodeChunkingTest extends TestCase
         $sameLine = CodeChunk::query()->whereHas('codeFile', fn ($q) => $q->where('path', 'SameLine.php'))->get();
         $this->assertCount(1, $sameLine);
         $this->assertSame('<?php class A { public function a() {} public function b() {} }', $sameLine->sole()->content);
+    }
+
+    public function test_prepared_chunks_skip_generation_queries_and_preserve_evidence_and_prompt(): void
+    {
+        [$revision] = $this->indexed(['Example.php' => (string) file_get_contents(base_path('tests/Fixtures/CodeChunking/Example.php'))]);
+        $revision->update(['metadata' => [...$revision->metadata, 'unrelated' => ['keep' => true]]]);
+        $builder = app(BuildRevisionChunks::class);
+        DB::enableQueryLog();
+        try {
+            $first = $builder->ensurePrepared($revision->id);
+            $firstQueries = array_column(DB::getQueryLog(), 'query');
+            $context = app(BuildContext::class)->build($revision->id, 'What does greet do?', 'keyword', 'qwen2.5-coder:7b');
+            DB::flushQueryLog();
+            $repeat = $builder->ensurePrepared($revision->id);
+            $repeatQueries = array_column(DB::getQueryLog(), 'query');
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+
+        $this->assertSame(['files' => 1, 'chunks' => 7, 'created' => 7, 'updated' => 0, 'reused' => false], $first);
+        $this->assertSame(['files' => 1, 'chunks' => 7, 'created' => 0, 'updated' => 0, 'reused' => true], $repeat);
+        $this->assertCount(1, array_filter($firstQueries, fn (string $sql): bool => str_contains($sql, 'from "code_symbols"')));
+        $this->assertCount(0, array_filter($repeatQueries, fn (string $sql): bool => str_contains($sql, '"code_symbols"')
+            || preg_match('/^(insert into|update|delete from) "code_chunks"/', $sql) === 1));
+        $this->assertCount(7, array_filter($firstQueries, fn (string $sql): bool => str_contains($sql, '"chunk_index" =')));
+        $this->assertCount(0, array_filter($repeatQueries, fn (string $sql): bool => str_contains($sql, '"chunk_index" =')));
+        $this->assertSame($context, app(BuildContext::class)->build($revision->id, 'What does greet do?', 'keyword', 'qwen2.5-coder:7b'));
+        $this->assertSame(['keep' => true], $revision->fresh()->metadata['unrelated']);
+        // Explicit CLI/Research rebuilding still performs generation and keeps its original result contract.
+        DB::enableQueryLog();
+        try {
+            $this->assertSame(['files' => 1, 'chunks' => 7, 'created' => 0, 'updated' => 0], $builder->handle($revision->id));
+            $queries = array_column(DB::getQueryLog(), 'query');
+            $this->assertCount(1, array_filter($queries, fn (string $sql): bool => str_contains($sql, 'from "code_symbols"')));
+            $this->assertCount(7, array_filter($queries, fn (string $sql): bool => str_contains($sql, '"chunk_index" =')));
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+    }
+
+    #[DataProvider('inconsistentPreparations')]
+    public function test_partial_stale_or_inconsistent_preparation_is_repaired(string $damage): void
+    {
+        [$revision] = $this->indexed(['Example.php' => (string) file_get_contents(base_path('tests/Fixtures/CodeChunking/Example.php'))]);
+        $builder = app(BuildRevisionChunks::class);
+        $builder->ensurePrepared($revision->id);
+        $context = app(BuildContext::class)->build($revision->id, 'What does greet do?', 'keyword', 'qwen2.5-coder:7b');
+        $chunk = CodeChunk::query()->orderBy('chunk_index')->firstOrFail();
+        $metadata = $revision->refresh()->metadata;
+        match ($damage) {
+            'partial' => $chunk->delete(),
+            'content' => $chunk->update(['content' => 'Corrupted persisted source']),
+            'range' => $chunk->update(['end_line' => 999]),
+            'extra' => $chunk->replicate()->forceFill(['chunk_index' => 999])->save(),
+            'negative index' => $chunk->replicate()->forceFill(['chunk_index' => -1])->save(),
+            'version' => $metadata['chunk_preparation']['algorithm_version'] = 'obsolete',
+            'identity' => $metadata['chunk_preparation']['identity'] = str_repeat('0', 64),
+            'legacy' => $metadata = array_diff_key($metadata, ['chunk_preparation' => true]),
+        };
+        $revision->update(['metadata' => $metadata]);
+
+        $this->assertFalse($builder->ensurePrepared($revision->id)['reused']);
+        $this->assertSame(7, CodeChunk::query()->count());
+        $this->assertSame($context, app(BuildContext::class)->build($revision->id, 'What does greet do?', 'keyword', 'qwen2.5-coder:7b'));
+        $this->assertTrue($builder->ensurePrepared($revision->id)['reused']);
+    }
+
+    /** @return array<string, array{string}> */
+    public static function inconsistentPreparations(): array
+    {
+        return ['partial' => ['partial'], 'content' => ['content'], 'range' => ['range'], 'extra' => ['extra'], 'negative index' => ['negative index'],
+            'version' => ['version'], 'identity' => ['identity'], 'legacy' => ['legacy']];
+    }
+
+    public function test_new_revisions_and_changed_symbols_require_independent_preparation(): void
+    {
+        $source = (string) file_get_contents(base_path('tests/Fixtures/CodeChunking/Example.php'));
+        [$first, $root] = $this->indexed(['Example.php' => $source]);
+        [$second] = $this->indexed(['Example.php' => $source], $first->project);
+        $builder = app(BuildRevisionChunks::class);
+        $this->assertFalse($builder->ensurePrepared($first->id)['reused']);
+        $this->assertFalse($builder->ensurePrepared($second->id)['reused']);
+        $this->assertTrue($builder->ensurePrepared($first->id)['reused']);
+        $this->assertSame(7, CodeChunk::query()->where('project_revision_id', $second->id)->count());
+        DB::table('code_symbols')->where('project_revision_id', $first->id)->update(['visibility' => 'private']);
+        app(PhpRevisionAnalyzer::class)->analyze($first, $root);
+        $this->assertArrayNotHasKey('chunk_preparation', $first->fresh()->metadata);
+        $this->assertFalse($builder->ensurePrepared($first->id)['reused']);
+        $this->assertTrue($builder->ensurePrepared($second->id)['reused']);
+    }
+
+    public function test_empty_preparations_are_ready_and_revisions_are_independent(): void
+    {
+        [$first] = $this->indexed(['empty.php' => '']);
+        [$second] = $this->indexed(['README.md' => 'No PHP files'], $first->project);
+        $builder = app(BuildRevisionChunks::class);
+        foreach ([$first, $second] as $revision) {
+            $this->assertFalse($builder->ensurePrepared($revision->id)['reused']);
+            $repeat = $builder->ensurePrepared($revision->id);
+            $this->assertTrue($repeat['reused']);
+            $this->assertSame(0, $repeat['chunks']);
+        }
+        $this->assertNotSame($first->fresh()->metadata['chunk_preparation']['identity'], $second->fresh()->metadata['chunk_preparation']['identity']);
+    }
+
+    public function test_eloquent_reanalysis_preserves_prepared_chunks_and_replaces_derived_facts(): void
+    {
+        $files = [];
+        foreach (['BaseRecord.php', 'Models.php', 'Unsupported.php'] as $path) {
+            $files[$path] = (string) file_get_contents(base_path('tests/Fixtures/LaravelModels/'.$path));
+        }
+        [$revision, $root] = $this->indexed($files);
+        $builder = app(BuildRevisionChunks::class);
+        $builder->ensurePrepared($revision->id);
+        $chunks = CodeChunk::query()->orderBy('id')->get()->toArray();
+        $preparation = $revision->fresh()->metadata['chunk_preparation'];
+        $counts = [DB::table('laravel_models')->count(), DB::table('laravel_model_relations')->count()];
+        $context = app(BuildContext::class)->build($revision->id, 'How are Album tracks related?', 'structure_aware', 'qwen2.5-coder:7b');
+
+        app(PhpRevisionAnalyzer::class)->analyze($revision, $root);
+
+        $this->assertSame($counts, [DB::table('laravel_models')->count(), DB::table('laravel_model_relations')->count()]);
+        $this->assertSame($chunks, CodeChunk::query()->orderBy('id')->get()->toArray());
+        $this->assertSame($preparation, $revision->fresh()->metadata['chunk_preparation']);
+        $this->assertTrue($builder->ensurePrepared($revision->id)['reused']);
+        $this->assertSame($context, app(BuildContext::class)->build($revision->id, 'How are Album tracks related?', 'structure_aware', 'qwen2.5-coder:7b'));
+    }
+
+    public function test_failed_preparation_rolls_back_and_can_recover(): void
+    {
+        [$revision, $root] = $this->indexed(['a.php' => '<?php echo 1;', 'z.php' => '<?php echo 2;']);
+        file_put_contents($root.'/z.php', '<?php echo 99;');
+        $builder = app(BuildRevisionChunks::class);
+        try {
+            $builder->ensurePrepared($revision->id);
+            $this->fail('An invalid snapshot must not be prepared.');
+        } catch (RuntimeException $exception) {
+            $this->assertStringContainsString('differs from its indexed hash', $exception->getMessage());
+        }
+        $this->assertDatabaseCount('code_chunks', 0);
+        $this->assertArrayNotHasKey('chunk_preparation', $revision->fresh()->metadata);
+        file_put_contents($root.'/z.php', '<?php echo 2;');
+        $this->assertFalse($builder->ensurePrepared($revision->id)['reused']);
+        $this->assertTrue($builder->ensurePrepared($revision->id)['reused']);
+    }
+
+    #[DataProvider('snapshotDamage')]
+    public function test_ready_preparation_still_rejects_damaged_snapshot(string $damage): void
+    {
+        [$revision, $root] = $this->indexed(['a.php' => '<?php echo 1;']);
+        $builder = app(BuildRevisionChunks::class);
+        $builder->ensurePrepared($revision->id);
+        if ($damage === 'tampered') {
+            file_put_contents($root.'/a.php', '<?php echo 99;');
+        } elseif ($damage === 'missing') {
+            unlink($root.'/a.php');
+        } else {
+            Storage::disk('repository_snapshots')->put('outside.php', '<?php echo 1;');
+            unlink($root.'/a.php');
+            $this->assertTrue(symlink(Storage::disk('repository_snapshots')->path('outside.php'), $root.'/a.php'));
+        }
+        $this->expectException(RuntimeException::class);
+        $builder->ensurePrepared($revision->id);
+    }
+
+    /** @return array<string, array{string}> */
+    public static function snapshotDamage(): array
+    {
+        return ['tampered' => ['tampered'], 'missing' => ['missing'], 'symlink' => ['symlink']];
     }
 
     public function test_revisions_are_isolated_and_failed_builds_roll_back(): void

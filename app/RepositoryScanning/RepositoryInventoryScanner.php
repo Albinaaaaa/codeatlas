@@ -3,6 +3,7 @@
 namespace App\RepositoryScanning;
 
 use App\Models\CodeFile;
+use App\Models\ProjectRevision;
 use App\RepositoryScanning\Exceptions\RepositoryScanException;
 use Illuminate\Support\Facades\DB;
 
@@ -61,6 +62,7 @@ final class RepositoryInventoryScanner
         }
 
         DB::transaction(function () use ($revision, $rows): void {
+            ProjectRevision::query()->lockForUpdate()->findOrFail($revision->id);
             $query = CodeFile::query()
                 ->where('project_id', $revision->project_id)
                 ->where('project_revision_id', $revision->id);

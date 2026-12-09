@@ -2,8 +2,10 @@
 
 namespace Tests\Feature\Projects;
 
+use App\CodeChunking\BuildRevisionChunks;
 use App\Enums\ProjectSourceType;
 use App\Jobs\ScanProjectRepositoryJob;
+use App\Models\CodeChunk;
 use App\Models\LocalProjectSource;
 use App\Models\Project;
 use App\Models\ProjectRevision;
@@ -319,12 +321,18 @@ class RepositoryScanTest extends TestCase
         $this->scan($user, $project)->assertSessionHasNoErrors();
         $firstRevision = ProjectRevision::query()->sole();
         $firstSnapshotState = $this->directoryState($this->snapshotRoot($firstRevision));
+        app(BuildRevisionChunks::class)->ensurePrepared($firstRevision->id);
+        $chunks = CodeChunk::query()->orderBy('id')->get()->toArray();
+        $preparation = $firstRevision->fresh()->metadata['chunk_preparation'];
 
         $this->scan($user, $project)->assertSessionHasNoErrors();
 
         $this->assertDatabaseCount('project_revisions', 1);
         $this->assertDatabaseCount('index_runs', 2);
         $this->assertDatabaseCount('code_files', 3);
+        $this->assertSame($preparation, $firstRevision->fresh()->metadata['chunk_preparation']);
+        $this->assertSame($chunks, CodeChunk::query()->orderBy('id')->get()->toArray());
+        $this->assertTrue(app(BuildRevisionChunks::class)->ensurePrepared($firstRevision->id)['reused']);
         $this->assertSame(
             $firstSnapshotState,
             $this->directoryState($this->snapshotRoot($firstRevision->fresh())),

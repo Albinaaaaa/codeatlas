@@ -67,7 +67,7 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             }
 
             // This service reads and verifies the immutable snapshot; it never scans the live project source.
-            $chunks->handle($revision->id);
+            $chunks->ensurePrepared($revision->id);
             $question->forceFill(['status' => 'running', 'heartbeat_at' => now()])->save();
             $result = $inference->ask($revision->id, $question->question, $question->retrieval_method,
                 $question->requested_model, (int) config('services.ollama.interactive_lock_wait_seconds', 15));

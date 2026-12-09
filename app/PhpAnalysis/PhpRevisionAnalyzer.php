@@ -11,6 +11,7 @@ use App\Models\CodeSymbol;
 use App\Models\IndexRun;
 use App\Models\LaravelRoute;
 use App\Models\ProjectRevision;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -80,8 +81,12 @@ final class PhpRevisionAnalyzer
         }
 
         return DB::transaction(function () use ($revision, $run, $analyses): PhpRevisionAnalysis {
+            $lockedRevision = ProjectRevision::query()->lockForUpdate()->findOrFail($revision->id);
             $projectId = (int) $revision->project_id;
             $revisionId = (int) $revision->id;
+            $existingSymbols = CodeSymbol::query()->where('project_id', $projectId)
+                ->where('project_revision_id', $revisionId)->orderBy('id')->get();
+            $reuseSymbols = $this->unchangedSymbols($analyses, $existingSymbols);
 
             DB::table('analysis_issues')
                 ->where('project_id', $projectId)
@@ -92,14 +97,20 @@ final class PhpRevisionAnalyzer
                 ->where('project_id', $projectId)
                 ->where('project_revision_id', $revisionId)
                 ->delete();
+            // Derived model facts must be replaced even when identical symbols retain their IDs.
+            DB::table('laravel_models')->where('project_id', $projectId)->where('project_revision_id', $revisionId)->delete();
             DB::table('code_relations')
                 ->where('project_id', $projectId)
                 ->where('project_revision_id', $revisionId)
                 ->delete();
-            DB::table('code_symbols')
-                ->where('project_id', $projectId)
-                ->where('project_revision_id', $revisionId)
-                ->delete();
+            if (! $reuseSymbols) {
+                DB::table('code_symbols')->where('project_id', $projectId)->where('project_revision_id', $revisionId)->delete();
+                $metadata = $lockedRevision->getAttribute('metadata');
+                if (is_array($metadata) && array_key_exists('chunk_preparation', $metadata)) {
+                    unset($metadata['chunk_preparation']);
+                    $lockedRevision->forceFill(['metadata' => $metadata])->save();
+                }
+            }
 
             /** @var array<string, int> $symbolIds */
             $symbolIds = [];
@@ -116,7 +127,7 @@ final class PhpRevisionAnalyzer
                     $parentId = $symbol->parentKey === null
                         ? null
                         : $symbolIds[$analysis->file->codeFileId.':'.$symbol->parentKey];
-                    $record = new CodeSymbol([
+                    $record = $reuseSymbols ? $existingSymbols[$symbolCount] : new CodeSymbol([
                         'kind' => $symbol->kind,
                         'name' => $symbol->name,
                         'qualified_name' => $symbol->qualifiedName,
@@ -128,7 +139,9 @@ final class PhpRevisionAnalyzer
                     $record->revision()->associate($revision);
                     $record->codeFile()->associate($analysis->file->codeFileId);
                     $record->parentSymbol()->associate($parentId);
-                    $record->save();
+                    if (! $reuseSymbols) {
+                        $record->save();
+                    }
                     $symbolId = (int) $record->id;
                     $symbolIds[$localKey] = $symbolId;
                     $qualifiedSymbolIds[$symbol->qualifiedName] ??= $symbolId;
@@ -243,6 +256,35 @@ final class PhpRevisionAnalyzer
                 migrationIssuesPersisted: $migrationAnalysis['issues'],
             );
         });
+    }
+
+    /**
+     * @param  list<PhpFileAnalysis>  $analyses
+     * @param  Collection<int, CodeSymbol>  $symbols
+     */
+    private function unchangedSymbols(array $analyses, Collection $symbols): bool
+    {
+        $position = 0;
+        foreach ($analyses as $analysis) {
+            $parentIds = [];
+            foreach ($analysis->symbols as $symbol) {
+                $record = $symbols->get($position++);
+                if ($record === null || $record->only([
+                    'code_file_id', 'kind', 'name', 'qualified_name', 'visibility', 'start_line', 'end_line', 'parent_symbol_id',
+                ]) !== [
+                    'code_file_id' => $analysis->file->codeFileId, 'kind' => $symbol->kind, 'name' => $symbol->name,
+                    'qualified_name' => $symbol->qualifiedName, 'visibility' => $symbol->visibility,
+                    'start_line' => $symbol->startLine, 'end_line' => $symbol->endLine,
+                    'parent_symbol_id' => $symbol->parentKey === null ? null : $parentIds[$symbol->parentKey],
+                ]) {
+                    return false;
+                }
+                $parentIds[$symbol->key] = (int) $record->id;
+            }
+        }
+
+        // Keeping identical symbol identities prevents FK cascades from discarding prepared chunks on a rescan.
+        return $position === $symbols->count();
     }
 
     private function snapshotFile(string $root, string $relativePath): ?string

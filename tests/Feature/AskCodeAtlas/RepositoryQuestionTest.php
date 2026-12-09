@@ -89,6 +89,74 @@ class RepositoryQuestionTest extends TestCase
         $this->actingAs($project->owner)->getJson('/projects/'.$project->id.'/ask/'.$this->foreignQuestion($other, $foreign['revision'])->public_id)->assertNotFound();
     }
 
+    public function test_questions_models_and_methods_share_revision_preparation_but_not_inference(): void
+    {
+        $fixture = $this->researchFixture();
+        $revision = $fixture['revision']->fresh();
+        $project = $revision->project;
+        $metadata = $revision->metadata;
+        unset($metadata['chunk_preparation']);
+        $revision->update(['metadata' => $metadata]);
+        CodeChunk::query()->where('project_revision_id', $revision->id)->delete();
+        Queue::fake();
+        Http::fake(fn (Request $request) => str_ends_with($request->url(), '/api/show')
+            ? Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']])
+            : Http::response(['model' => $request->data()['model'], 'done' => true, 'done_reason' => 'stop', 'response' => 'Independent generated answer.']));
+        $answers = [];
+        foreach ([
+            ['What integer does answer() return?', 'qwen2.5-coder:1.5b', 'keyword'],
+            ['Which function returns an integer?', 'qwen2.5-coder:7b', 'baseline'],
+            ['Where is answer defined?', 'qwen2.5-coder:14b', 'structure_aware'],
+            ['What integer does answer() return?', 'qwen2.5-coder:1.5b', 'keyword'],
+        ] as $index => [$text, $model, $method]) {
+            $response = $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', [
+                ...$this->payload($revision->id), 'question' => $text, 'model' => $model, 'retrieval_method' => $method,
+            ])->assertAccepted();
+            $question = RepositoryQuestion::query()->where('public_id', $response->json('id'))->sole();
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            try {
+                (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+                $queries = array_column(DB::getQueryLog(), 'query');
+            } finally {
+                DB::disableQueryLog();
+                DB::flushQueryLog();
+            }
+            $answers[] = $question->fresh();
+            $this->assertSame('completed', $answers[$index]->status);
+            $generationQueries = array_filter($queries, fn (string $sql): bool => str_contains($sql, 'from "code_symbols"')
+                && str_contains($sql, '"code_file_id" ='));
+            $this->assertCount($index === 0 ? 1 : 0, $generationQueries);
+            if ($index > 0) {
+                $this->assertCount(0, array_filter($queries, fn (string $sql): bool => preg_match('/^(insert into|update|delete from) "code_chunks"/', $sql) === 1));
+            }
+            Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/api/generate')
+                && $request->data()['model'] === $model && str_contains($request->data()['prompt'], $text));
+        }
+        $this->assertSame($answers[0]->source_chunks, $answers[3]->source_chunks);
+        $this->assertSame($answers[0]->source_context, $answers[3]->source_context);
+        $this->assertSame($answers[0]->prompt_sha256, $answers[3]->prompt_sha256);
+        $this->assertNotSame($answers[0]->prompt_sha256, $answers[1]->prompt_sha256);
+        $this->assertCount(4, Http::recorded(fn (Request $request): bool => str_ends_with($request->url(), '/api/generate')));
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 4);
+    }
+
+    public function test_tampered_prepared_snapshot_fails_before_any_inference_request(): void
+    {
+        $fixture = $this->researchFixture();
+        $project = $fixture['revision']->project;
+        Queue::fake();
+        $response = $this->actingAs($project->owner)->postJson('/projects/'.$project->id.'/ask', $this->payload($fixture['revision']->id))
+            ->assertAccepted();
+        $question = RepositoryQuestion::query()->where('public_id', $response->json('id'))->sole();
+        file_put_contents($fixture['root'].'/answer.php', '<?php echo "tampered";');
+
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+
+        $this->assertSame('failed', $question->fresh()->status);
+        Http::assertNothingSent();
+    }
+
     public function test_repeated_idempotency_key_is_reused_but_cannot_change_selected_configuration(): void
     {
         $fixture = $this->researchFixture();
