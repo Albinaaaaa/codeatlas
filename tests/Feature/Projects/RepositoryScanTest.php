@@ -377,7 +377,11 @@ class RepositoryScanTest extends TestCase
         $this->assertSame(['user_id', 'user_id'], array_column($facts['relations'], 'foreign_key'));
         $this->assertSame([[14, 17], [16, 19]], array_map(fn (array $row): array => [$row['start_line'], $row['end_line']], $facts['relations']));
         $this->assertSame(['orders', 'users'], array_column($facts['tables'], 'name'));
-        $this->assertCount(7, $facts['columns']);
+        $this->assertCount(11, $facts['columns']);
+        $this->assertSame([
+            'orders' => ['id', 'user_id', 'status', 'created_at', 'updated_at'],
+            'users' => ['id', 'name', 'email', 'password', 'created_at', 'updated_at'],
+        ], collect($facts['columns'])->groupBy('table_name')->map(fn ($columns) => $columns->pluck('name')->all())->all());
         $status = collect($facts['columns'])->first(fn (array $row): bool => $row['table_name'] === 'orders' && $row['name'] === 'status');
         $this->assertSame('pending', $status['default_value']);
         $this->assertSame(14, json_decode($status['metadata'], true)['start_line']);
@@ -386,14 +390,13 @@ class RepositoryScanTest extends TestCase
             'table_name', 'column_name', 'referenced_table_name', 'referenced_column_name',
         ]))));
         $this->assertSame(16, json_decode($facts['foreign_keys'][0]['metadata'], true)['start_line']);
-        // Anonymous migrations are not PHP symbols; timestamps() is an existing schema limitation.
+        // The generic PHP analyzer does not index anonymous migration classes.
         $issues = DB::table('analysis_issues')->where('project_id', $project->id)->where('project_revision_id', $revision->id)->get();
-        $this->assertCount(4, $issues);
+        $this->assertCount(2, $issues);
         $this->assertCount(2, $issues->where('code', 'php.unsupported_anonymous_class'));
-        $this->assertCount(2, $issues->where('code', 'laravel_migration.unsupported'));
-        $this->assertSame([15, 16], $issues->where('category', 'laravel_migration')->pluck('start_line')->sort()->values()->all());
+        $this->assertCount(0, $issues->where('category', 'laravel_migration'));
         $this->actingAs($user)->get(route('projects.show', $project))->assertInertia(fn (Assert $page) => $page
-            ->has('routes', 1)->has('models', 2)->has('database.tables', 2)->has('database.columns', 7)->has('database.foreign_keys', 1)
+            ->has('routes', 1)->has('models', 2)->has('database.tables', 2)->has('database.columns', 11)->has('database.foreign_keys', 1)
             ->where('overview.statistics.files', 6)->where('overview.statistics.routes', 1)->where('overview.statistics.models', 2));
 
         $queue = Queue::getFacadeRoot();

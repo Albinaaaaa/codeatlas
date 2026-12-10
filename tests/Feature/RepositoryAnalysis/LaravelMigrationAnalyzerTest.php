@@ -11,6 +11,7 @@ use App\PhpAnalysis\PhpFileAnalyzer;
 use App\PhpAnalysis\PhpFileInput;
 use App\PhpAnalysis\PhpRevisionAnalyzer;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
 
@@ -86,6 +87,59 @@ class LaravelMigrationAnalyzerTest extends TestCase
             'referenced_column_name' => 'key',
         ]);
         $this->assertDatabaseMissing('database_foreign_keys', ['referenced_table_name' => 'grs']);
+    }
+
+    #[DataProvider('timestampArguments')]
+    public function test_timestamps_expands_only_resolved_forward_calls(string $arguments, ?int $precision, bool $supported): void
+    {
+        $revision = $this->regressionRevision();
+        $file = $revision->codeFiles()->sole();
+        $source = str_replace('ARGUMENTS', $arguments, <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Schema;
+return new class extends \Illuminate\Database\Migrations\Migration {
+    public function up() {
+        Schema::create('entries', function ($blueprint) {
+            $other->timestamps();
+            $blueprint->timestamps(
+                ARGUMENTS
+            );
+        });
+    }
+    public function down() {
+        Schema::table('entries', function ($blueprint) { $blueprint->timestamps(); });
+    }
+};
+PHP);
+        $analysis = app(PhpFileAnalyzer::class)->analyze(new PhpFileInput($file->id, $file->path, $source));
+        $result = app(LaravelMigrationAnalyzer::class)->persist($revision, [$analysis], null);
+        $columns = DB::table('database_columns')->orderBy('ordinal_position')->get();
+        $this->assertSame($supported ? 1 : 2, $result['issues']);
+        $this->assertSame($supported ? ['created_at', 'updated_at'] : [], $columns->pluck('name')->all());
+        $this->assertDatabaseCount('database_indexes', 0);
+        $this->assertDatabaseCount('database_foreign_keys', 0);
+        foreach ($columns as $column) {
+            $this->assertSame('timestamp', $column->data_type);
+            $this->assertSame('timestamp', $column->native_type);
+            $this->assertTrue($column->is_nullable);
+            $this->assertNull($column->default_value);
+            $metadata = json_decode($column->metadata, true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame($file->path, $metadata['source_path']);
+            $this->assertSame([7, 9], [$metadata['start_line'], $metadata['end_line']]);
+            $this->assertSame($precision, $metadata['precision'] ?? null);
+        }
+    }
+
+    public static function timestampArguments(): array
+    {
+        return [
+            'omitted' => ['', null, true],
+            'positional' => ['3', 3, true],
+            'named' => ['precision: 6', 6, true],
+            'default precision' => ['precision: null', null, true],
+            'dynamic' => ['$precision', null, false],
+            'unknown parameter' => ['other: 4', null, false],
+        ];
     }
 
     private function regressionRevision(): ProjectRevision

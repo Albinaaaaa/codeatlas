@@ -153,6 +153,28 @@ final class LaravelMigrationAnalyzer
             return;
         }
         $method = strtolower($root->name->toString());
+        if ($method === 'timestamps') {
+            $arg = $root->args[0] ?? null;
+            if ($modifiers !== [] || count($root->args) > 1 || ($arg !== null && (
+                ! $arg instanceof Node\Arg || $arg->unpack || ! in_array($arg->name?->toString(), [null, 'precision'], true)
+                || (! $arg->value instanceof Node\Scalar\Int_ && ! ($arg->value instanceof Node\Expr\ConstFetch
+                    && strtolower($arg->value->name->toString()) === 'null'))
+            ))) {
+                $this->unsupported($revision, $run, $file, $call, $count);
+
+                return;
+            }
+            $metadata = $this->provenance($file, $root);
+            if ($arg?->value instanceof Node\Scalar\Int_) {
+                $metadata['precision'] = $arg->value->value;
+            }
+            foreach (['created_at', 'updated_at'] as $name) {
+                $this->insertColumn($revision, $tableId, $name, 'timestamp', 'timestamp', true, null, $metadata);
+                $count['columns']++;
+            }
+
+            return;
+        }
         $args = array_map(fn (Node\Arg $arg): mixed => $this->literal($arg->value), $root->args);
         if (in_array($method, ['primary', 'unique', 'index'], true)) {
             $columns = $this->strings($args[0] ?? null);
@@ -235,12 +257,7 @@ final class LaravelMigrationAnalyzer
                 $default = $modifier['value'] ?? null;
             }
         }
-        DB::table('database_columns')->insert([
-            'project_id' => $revision->project_id, 'project_revision_id' => $revision->id, 'database_table_id' => $tableId,
-            'name' => $column, 'ordinal_position' => DB::table('database_columns')->where('database_table_id', $tableId)->count() + 1,
-            'data_type' => $types[$method], 'native_type' => $method, 'is_nullable' => $nullable,
-            'default_value' => is_scalar($default) ? (string) $default : null, 'metadata' => json_encode($metadata), 'created_at' => now(), 'updated_at' => now(),
-        ]);
+        $this->insertColumn($revision, $tableId, $column, $types[$method], $method, $nullable, $default, $metadata);
         $count['columns']++;
         $constrained = collect($modifiers)->first(fn (array $modifier): bool => ($modifier['name'] ?? null) === 'constrained');
         if ($constrained !== null) {
@@ -269,6 +286,17 @@ final class LaravelMigrationAnalyzer
             $this->blueprintCall(new Node\Expr\MethodCall(new Node\Expr\Variable('table'), new Node\Identifier($kind),
                 [new Node\Arg(new Node\Scalar\String_($column))], $call->getAttributes()), $table, $tableId, $file, $revision, $run, $count);
         }
+    }
+
+    /** @param array<string, mixed> $metadata */
+    private function insertColumn(ProjectRevision $revision, int $tableId, string $name, string $type, string $nativeType, bool $nullable, mixed $default, array $metadata): void
+    {
+        DB::table('database_columns')->insert([
+            'project_id' => $revision->project_id, 'project_revision_id' => $revision->id, 'database_table_id' => $tableId,
+            'name' => $name, 'ordinal_position' => DB::table('database_columns')->where('database_table_id', $tableId)->count() + 1,
+            'data_type' => $type, 'native_type' => $nativeType, 'is_nullable' => $nullable,
+            'default_value' => is_scalar($default) ? (string) $default : null, 'metadata' => json_encode($metadata), 'created_at' => now(), 'updated_at' => now(),
+        ]);
     }
 
     /** @return array{string, string, ?string}|null */
