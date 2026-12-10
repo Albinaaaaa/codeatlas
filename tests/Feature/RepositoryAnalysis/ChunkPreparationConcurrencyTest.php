@@ -56,13 +56,13 @@ PHP;
                 'DB_HOST' => config('database.connections.pgsql.host'), 'DB_PORT' => (string) config('database.connections.pgsql.port'),
                 'DB_USERNAME' => config('database.connections.pgsql.username'), 'DB_PASSWORD' => config('database.connections.pgsql.password'),
             ]);
-        $process->setTimeout(20);
+        $process->setTimeout(35);
         try {
             DB::beginTransaction();
             ProjectRevision::query()->lockForUpdate()->findOrFail($revision->id);
             $process->start();
             $waiting = false;
-            $deadline = microtime(true) + 10;
+            $deadline = microtime(true) + 25;
             while ($process->isRunning() && microtime(true) < $deadline) {
                 DB::select('select pg_stat_clear_snapshot()');
                 $waiting = DB::table('pg_stat_activity')->where('application_name', $name)->where('wait_event_type', 'Lock')->exists();

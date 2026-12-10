@@ -188,6 +188,13 @@ final class LaravelMigrationAnalyzer
 
                 return;
             }
+            $columnIds = DB::table('database_columns')->where('database_table_id', $tableId)
+                ->whereIn('name', $columns)->pluck('id', 'name')->all();
+            if (count($columnIds) !== count($columns)) {
+                $this->unsupported($revision, $run, $file, $root, $count);
+
+                return;
+            }
             $fkId = DB::table('database_foreign_keys')->insertGetId([
                 'project_id' => $revision->project_id, 'project_revision_id' => $revision->id, 'database_table_id' => $tableId,
                 'referenced_database_table_id' => $this->tables[$referencedTable] ?? null,
@@ -199,7 +206,7 @@ final class LaravelMigrationAnalyzer
             foreach ($columns as $position => $column) {
                 DB::table('database_foreign_key_columns')->insert([
                     'project_id' => $revision->project_id, 'project_revision_id' => $revision->id, 'database_foreign_key_id' => $fkId,
-                    'database_column_id' => DB::table('database_columns')->where('database_table_id', $tableId)->where('name', $column)->value('id'),
+                    'database_column_id' => $columnIds[$column],
                     'ordinal_position' => $position + 1, 'referenced_column_name' => $references[$position], 'created_at' => now(), 'updated_at' => now(),
                 ]);
             }
@@ -207,7 +214,7 @@ final class LaravelMigrationAnalyzer
 
             return;
         }
-        $types = ['id' => 'bigint', 'bigincrements' => 'bigint', 'increments' => 'integer', 'integer' => 'integer', 'biginteger' => 'bigint', 'string' => 'varchar', 'text' => 'text', 'boolean' => 'boolean', 'date' => 'date', 'datetime' => 'datetime', 'timestamp' => 'timestamp', 'uuid' => 'uuid', 'foreignid' => 'bigint'];
+        $types = ['id' => 'bigint', 'bigincrements' => 'bigint', 'increments' => 'integer', 'integer' => 'integer', 'biginteger' => 'bigint', 'unsignedbiginteger' => 'bigint', 'string' => 'varchar', 'text' => 'text', 'boolean' => 'boolean', 'date' => 'date', 'datetime' => 'datetime', 'timestamp' => 'timestamp', 'uuid' => 'uuid', 'foreignid' => 'bigint'];
         if (! isset($types[$method]) || (! is_string($args[0] ?? null) && ! in_array($method, ['id', 'increments', 'bigincrements'], true))) {
             $this->unsupported($revision, $run, $file, $root, $count);
 
@@ -259,7 +266,8 @@ final class LaravelMigrationAnalyzer
         }
         if ($method === 'id' || $method === 'increments' || $method === 'bigincrements' || in_array('primary', $modifierNames, true) || in_array('unique', $modifierNames, true) || in_array('index', $modifierNames, true)) {
             $kind = ($method === 'id' || $method === 'increments' || $method === 'bigincrements' || in_array('primary', $modifierNames, true)) ? 'primary' : (in_array('unique', $modifierNames, true) ? 'unique' : 'index');
-            $this->blueprintCall(new Node\Expr\MethodCall(new Node\Expr\Variable('table'), new Node\Identifier($kind), [new Node\Arg(new Node\Scalar\String_($column))]), $table, $tableId, $file, $revision, $run, $count);
+            $this->blueprintCall(new Node\Expr\MethodCall(new Node\Expr\Variable('table'), new Node\Identifier($kind),
+                [new Node\Arg(new Node\Scalar\String_($column))], $call->getAttributes()), $table, $tableId, $file, $revision, $run, $count);
         }
     }
 

@@ -2,10 +2,13 @@
 
 namespace Tests\Feature\RepositoryAnalysis;
 
+use App\LaravelAnalysis\LaravelMigrationAnalyzer;
 use App\Models\AnalysisIssue;
 use App\Models\CodeFile;
 use App\Models\ProjectRevision;
 use App\Models\User;
+use App\PhpAnalysis\PhpFileAnalyzer;
+use App\PhpAnalysis\PhpFileInput;
 use App\PhpAnalysis\PhpRevisionAnalyzer;
 use Illuminate\Support\Facades\DB;
 use Tests\RefreshDatabase;
@@ -33,6 +36,13 @@ class LaravelMigrationAnalyzerTest extends TestCase
         $this->assertNotNull($table);
         $this->assertSame(5, DB::table('database_columns')->where('database_table_id', $table->id)->count());
         $this->assertSame(4, DB::table('database_indexes')->where('database_table_id', $table->id)->count());
+        foreach (['orders_primary_id' => 12, 'orders_unique_number' => 13] as $name => $line) {
+            $index = DB::table('database_indexes')->where('database_table_id', $table->id)->where('name', $name)->sole();
+            $metadata = json_decode($index->metadata, true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame($path, $metadata['source_path']);
+            $this->assertSame($line, $metadata['start_line']);
+            $this->assertSame($line, $metadata['end_line']);
+        }
         $foreignKey = DB::table('database_foreign_keys')->where('database_table_id', $table->id)->first();
         $this->assertSame('tenants', $foreignKey->referenced_table_name);
         $this->assertSame(2, DB::table('database_foreign_key_columns')->where('database_foreign_key_id', $foreignKey->id)->count());
@@ -124,5 +134,35 @@ class LaravelMigrationAnalyzerTest extends TestCase
         $this->assertDatabaseHas('analysis_issues', ['id' => $otherIssue->id, 'project_revision_id' => $otherRevision->id]);
         $this->assertDatabaseHas('analysis_issues', ['project_revision_id' => $revision->id, 'category' => 'laravel_migration', 'code' => 'laravel_migration.unsupported']);
         $this->assertDatabaseCount('database_tables', 0);
+    }
+
+    public function test_foreign_key_with_an_unsupported_local_column_is_reported_without_partial_persistence(): void
+    {
+        $revision = $this->regressionRevision();
+        $file = $revision->codeFiles()->sole();
+        $source = <<<'PHP'
+<?php
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::create('entries', function (Blueprint $table): void {
+            $table->id();
+            $table->json('owner_id');
+            $table->foreign('owner_id')->references('id')->on('users');
+        });
+    }
+};
+PHP;
+        $analysis = app(PhpFileAnalyzer::class)->analyze(new PhpFileInput($file->id, $file->path, $source));
+
+        $result = app(LaravelMigrationAnalyzer::class)->persist($revision, [$analysis], null);
+
+        $this->assertSame(2, $result['issues']);
+        $this->assertSame(0, $result['foreign_keys']);
+        $this->assertDatabaseCount('database_columns', 1);
+        $this->assertDatabaseCount('database_foreign_keys', 0);
+        $this->assertDatabaseCount('database_foreign_key_columns', 0);
     }
 }

@@ -3,17 +3,27 @@
 namespace Tests\Feature\Projects;
 
 use App\CodeChunking\BuildRevisionChunks;
+use App\ContextBuilding\BuildContext;
 use App\Enums\ProjectSourceType;
+use App\Inference\OllamaInference;
+use App\Jobs\AnswerRepositoryQuestionJob;
 use App\Jobs\ScanProjectRepositoryJob;
 use App\Models\CodeChunk;
 use App\Models\LocalProjectSource;
 use App\Models\Project;
 use App\Models\ProjectRevision;
 use App\Models\ProjectSource;
+use App\Models\RepositoryQuestion;
 use App\Models\User;
 use App\ProjectSources\LocalDirectorySource;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Inertia\Testing\AssertableInertia as Assert;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -340,6 +350,127 @@ class RepositoryScanTest extends TestCase
         $this->assertFalse(
             (bool) $project->indexRuns()->latest('id')->firstOrFail()->statistics['revision_created'],
         );
+    }
+
+    public function test_connected_laravel_orders_workflow_and_unchanged_rescan_preserve_facts_chunks_and_saved_answer(): void
+    {
+        File::copyDirectory(base_path('tests/Fixtures/Repositories/laravel-orders'), $this->workspace.'/orders');
+        $user = User::factory()->create();
+        $project = $this->createProject($user, 'laravel-orders-workflow');
+        app(LocalDirectorySource::class)->connect($project, 'orders');
+        Http::preventStrayRequests();
+
+        $this->scan($user, $project)->assertSessionHasNoErrors();
+
+        $revision = $project->revisions()->sole();
+        $facts = $this->laravelFacts($revision);
+        $this->assertCount(1, $facts['routes']);
+        $this->assertSame('/orders', '/'.ltrim($facts['routes'][0]['uri'], '/'));
+        $this->assertSame('GET', $facts['routes'][0]['method']);
+        $this->assertSame('orders.index', $facts['routes'][0]['name']);
+        $this->assertSame('App\\Http\\Controllers\\OrderController@index', $facts['routes'][0]['action']);
+        $this->assertSame(['auth'], json_decode($facts['routes'][0]['middleware'], true));
+        $this->assertSame([6, 8], [$facts['routes'][0]['start_line'], $facts['routes'][0]['end_line']]);
+        $this->assertCount(2, $facts['models']);
+        $this->assertSame(['orders', 'users'], array_column($facts['models'], 'table_name'));
+        $this->assertSame(['belongsTo', 'hasMany'], array_column($facts['relations'], 'relation_type'));
+        $this->assertSame(['user_id', 'user_id'], array_column($facts['relations'], 'foreign_key'));
+        $this->assertSame([[14, 17], [16, 19]], array_map(fn (array $row): array => [$row['start_line'], $row['end_line']], $facts['relations']));
+        $this->assertSame(['orders', 'users'], array_column($facts['tables'], 'name'));
+        $this->assertCount(7, $facts['columns']);
+        $status = collect($facts['columns'])->first(fn (array $row): bool => $row['table_name'] === 'orders' && $row['name'] === 'status');
+        $this->assertSame('pending', $status['default_value']);
+        $this->assertSame(14, json_decode($status['metadata'], true)['start_line']);
+        $this->assertCount(1, $facts['foreign_keys']);
+        $this->assertSame(['orders', 'user_id', 'users', 'id'], array_values(array_intersect_key($facts['foreign_keys'][0], array_flip([
+            'table_name', 'column_name', 'referenced_table_name', 'referenced_column_name',
+        ]))));
+        $this->assertSame(16, json_decode($facts['foreign_keys'][0]['metadata'], true)['start_line']);
+        // Anonymous migrations are not PHP symbols; timestamps() is an existing schema limitation.
+        $issues = DB::table('analysis_issues')->where('project_id', $project->id)->where('project_revision_id', $revision->id)->get();
+        $this->assertCount(4, $issues);
+        $this->assertCount(2, $issues->where('code', 'php.unsupported_anonymous_class'));
+        $this->assertCount(2, $issues->where('code', 'laravel_migration.unsupported'));
+        $this->assertSame([15, 16], $issues->where('category', 'laravel_migration')->pluck('start_line')->sort()->values()->all());
+        $this->actingAs($user)->get(route('projects.show', $project))->assertInertia(fn (Assert $page) => $page
+            ->has('routes', 1)->has('models', 2)->has('database.tables', 2)->has('database.columns', 7)->has('database.foreign_keys', 1)
+            ->where('overview.statistics.files', 6)->where('overview.statistics.routes', 1)->where('overview.statistics.models', 2));
+
+        $queue = Queue::getFacadeRoot();
+        Queue::fake();
+        Http::fake(fn (Request $request) => str_ends_with($request->url(), '/api/show')
+            ? Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']])
+            : Http::response(['model' => 'qwen2.5-coder:1.5b', 'done' => true, 'done_reason' => 'stop', 'response' => 'GET /orders uses OrderController::index behind auth.']));
+        $text = 'Which route lists orders, which controller method handles it, and which middleware protects it?';
+        $response = $this->postJson(route('projects.ask.store', $project), [
+            'revision_id' => $revision->id, 'question' => $text, 'model' => 'qwen2.5-coder:1.5b', 'idempotency_key' => (string) Str::uuid(),
+        ])->assertAccepted();
+        $question = RepositoryQuestion::query()->where('public_id', $response->json('id'))->sole();
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        Queue::swap($queue);
+        $savedQuestion = $question->fresh();
+        $answer = $savedQuestion->getAttributes();
+        $this->assertSame('completed', $answer['status']);
+        $this->assertSame('keyword', $answer['retrieval_method']);
+        $this->assertNotEmpty($savedQuestion->source_context);
+        $this->assertNotEmpty($savedQuestion->source_chunks);
+        $routeEvidence = collect($savedQuestion->source_chunks)->firstWhere('path', 'routes/web.php');
+        $this->assertNotNull($routeEvidence);
+        $this->assertLessThanOrEqual(6, $routeEvidence['start_line']);
+        $this->assertGreaterThanOrEqual(8, $routeEvidence['end_line']);
+        $this->assertSame($revision->id, $routeEvidence['revision_id']);
+        $this->assertSame($revision->identifier, $routeEvidence['revision_identifier']);
+        $this->assertContains('routes/web.php:'.$routeEvidence['start_line'].'-'.$routeEvidence['end_line'],
+            array_column($savedQuestion->source_context, 'source'));
+        $chunks = CodeChunk::query()->where('project_revision_id', $revision->id)->orderBy('id')->get()->toArray();
+        $symbols = DB::table('code_symbols')->where('project_revision_id', $revision->id)->orderBy('id')->get()->all();
+        $preparation = $revision->fresh()->metadata['chunk_preparation'];
+        $context = app(BuildContext::class)->build($revision->id, $text, 'keyword', 'qwen2.5-coder:1.5b');
+
+        $this->scan($user, $project)->assertSessionHasNoErrors();
+
+        $this->assertSame($revision->id, $project->revisions()->sole()->id);
+        $run = $project->indexRuns()->latest('id')->firstOrFail();
+        $this->assertSame('completed', $run->status);
+        $this->assertFalse($run->statistics['revision_created']);
+        $this->assertSame($facts, $this->laravelFacts($revision));
+        $this->assertEquals($symbols, DB::table('code_symbols')->where('project_revision_id', $revision->id)->orderBy('id')->get()->all());
+        $this->assertSame($chunks, CodeChunk::query()->where('project_revision_id', $revision->id)->orderBy('id')->get()->toArray());
+        $this->assertSame($preparation, $revision->fresh()->metadata['chunk_preparation']);
+        $this->assertTrue(app(BuildRevisionChunks::class)->ensurePrepared($revision->id)['reused']);
+        $this->assertSame($context, app(BuildContext::class)->build($revision->id, $text, 'keyword', 'qwen2.5-coder:1.5b'));
+        $this->getJson(route('projects.ask.show', [$project, $question->public_id]))->assertOk()->assertJsonPath('status', 'completed');
+        $this->assertSame($answer, $question->fresh()->getAttributes());
+        $this->assertCount(1, Http::recorded(fn (Request $request): bool => str_ends_with($request->url(), '/api/generate')));
+    }
+
+    /** @return array<string, list<array<string, mixed>>> */
+    private function laravelFacts(ProjectRevision $revision): array
+    {
+        $scope = fn (string $table): Builder => DB::table($table)->where($table.'.project_id', $revision->project_id)->where($table.'.project_revision_id', $revision->id);
+        $queries = [
+            'routes' => $scope('laravel_routes')->orderBy('uri')->orderBy('method')
+                ->select(['method', 'uri', 'name', 'action', 'middleware', 'start_line', 'end_line']),
+            'models' => $scope('laravel_models')->orderBy('table_name')->select(['table_name', 'connection', 'traits', 'metadata']),
+            'relations' => $scope('laravel_model_relations')->join('laravel_models', 'laravel_models.id', '=', 'laravel_model_relations.laravel_model_id')
+                ->selectRaw("laravel_models.metadata->>'class' as owner")
+                ->addSelect(['laravel_model_relations.name', 'relation_type', 'related_model', 'foreign_key', 'local_key', 'start_line', 'end_line'])
+                ->orderBy('owner')->orderBy('laravel_model_relations.name'),
+            'tables' => $scope('database_tables')->orderBy('name')->select(['name', 'schema_name', 'type', 'metadata']),
+            'columns' => $scope('database_columns')->join('database_tables', 'database_tables.id', '=', 'database_columns.database_table_id')
+                ->orderBy('database_tables.name')->orderBy('ordinal_position')->select(['database_tables.name as table_name', 'database_columns.name', 'data_type', 'native_type', 'is_nullable', 'default_value', 'database_columns.metadata']),
+            'foreign_keys' => $scope('database_foreign_keys')->join('database_tables', 'database_tables.id', '=', 'database_foreign_keys.database_table_id')
+                ->join('database_foreign_key_columns', 'database_foreign_key_columns.database_foreign_key_id', '=', 'database_foreign_keys.id')
+                ->join('database_columns', 'database_columns.id', '=', 'database_foreign_key_columns.database_column_id')
+                ->select(['database_tables.name as table_name', 'database_columns.name as column_name', 'referenced_table_name', 'referenced_column_name', 'database_foreign_keys.metadata'])
+                ->orderBy('database_tables.name')->orderBy('database_foreign_keys.name')->orderBy('database_foreign_key_columns.ordinal_position'),
+            'indexes' => $scope('database_indexes')->join('database_tables', 'database_tables.id', '=', 'database_indexes.database_table_id')
+                ->join('database_index_columns', 'database_index_columns.database_index_id', '=', 'database_indexes.id')
+                ->select(['database_tables.name as table_name', 'database_indexes.name', 'is_unique', 'is_primary', 'expression', 'database_indexes.metadata'])
+                ->orderBy('database_tables.name')->orderBy('database_indexes.name')->orderBy('ordinal_position'),
+        ];
+
+        return array_map(fn (Builder $query): array => $query->get()->map(fn (object $row): array => (array) $row)->all(), $queries);
     }
 
     public function test_scanning_never_modifies_the_original_repository(): void
