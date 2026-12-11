@@ -7,6 +7,7 @@ use App\Http\Controllers\LocaleController;
 use App\Http\Controllers\LocalProjectSourceController;
 use App\Http\Controllers\ProjectController;
 use App\Http\Controllers\ProjectScanController;
+use App\Http\Controllers\RepositoryUploadController;
 use App\Http\Controllers\Research\AiEvaluationController;
 use App\Http\Controllers\Research\DatasetController;
 use App\Http\Controllers\Research\EvaluationController;
@@ -22,6 +23,15 @@ Route::patch('locale', [LocaleController::class, 'update'])
 
 Route::middleware(['auth', 'verified'])->group(function () {
     Route::inertia('dashboard', 'dashboard')->name('dashboard');
+
+    Route::prefix('projects/{project}/uploads')->middleware('can:update,project')
+        ->controller(RepositoryUploadController::class)->group(function () {
+            Route::post('/', 'store');
+            Route::get('{upload}', 'show')->whereNumber('upload');
+            Route::post('{upload}/files', 'files')->whereNumber('upload');
+            Route::post('{upload}/complete', 'complete')->whereNumber('upload');
+            Route::delete('{upload}', 'cancel')->whereNumber('upload');
+        });
 
     Route::resource('projects', ProjectController::class)
         ->only(['index', 'create', 'store', 'show']);

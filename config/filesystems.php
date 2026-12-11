@@ -47,6 +47,14 @@ return [
             'report' => true,
         ],
 
+        'repository_uploads' => [
+            'driver' => 'local',
+            'root' => storage_path('app/private/repository-uploads'),
+            'visibility' => 'private',
+            'serve' => false,
+            'throw' => true,
+        ],
+
         'thesis_research' => [
             'driver' => 'local',
             'root' => storage_path('app/private/thesis-research'),
