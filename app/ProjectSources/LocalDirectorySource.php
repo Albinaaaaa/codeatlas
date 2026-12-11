@@ -8,6 +8,7 @@ use App\Models\Project;
 use App\Models\ProjectSource;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 
 final class LocalDirectorySource
@@ -28,6 +29,9 @@ final class LocalDirectorySource
 
         return DB::transaction(function () use ($project, $relativePath): ProjectSource {
             Project::query()->lockForUpdate()->findOrFail($project->id);
+            if ($project->connectedSources()->where('type', '!=', ProjectSourceType::LocalDirectory->value)->exists()) {
+                throw ValidationException::withMessages(['path' => 'Disconnect the active source before connecting a directory.']);
+            }
             $source = $this->query($project)
                 ->lockForUpdate()
                 ->first();

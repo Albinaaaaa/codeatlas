@@ -2,7 +2,6 @@
 
 namespace App\Models;
 
-use App\Enums\ProjectSourceType;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -51,8 +50,7 @@ class Project extends Model
     public function connectedSources(): HasMany
     {
         return $this->sources()->where(fn ($query) => $query
-            ->where('type', '!=', ProjectSourceType::LocalDirectory->value)
-            ->orWhereHas('local'));
+            ->whereHas('local')->orWhereHas('activeUpload'));
     }
 
     /** @return HasMany<ProjectRevision, $this> */

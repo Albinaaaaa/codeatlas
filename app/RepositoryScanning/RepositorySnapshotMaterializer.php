@@ -19,10 +19,12 @@ final class RepositorySnapshotMaterializer
         private readonly Filesystem $files,
     ) {}
 
+    /** @param list<array{path:string,hash:string,size:int}>|null $expected */
     public function materialize(
         Project $project,
         ProjectSource $source,
         string $resolvedRoot,
+        ?array $expected = null,
     ): ResolvedRepositorySnapshot {
         if ((int) $source->project_id !== (int) $project->id) {
             throw RepositoryScanException::sourceUnavailable();
@@ -54,6 +56,9 @@ final class RepositorySnapshotMaterializer
                 $this->maxFileSize($project),
             );
             $fingerprint = $this->fingerprint($manifest);
+            if ($expected !== null && ($manifest !== $expected || $issues !== [])) {
+                throw RepositoryScanException::preparationFailed();
+            }
             [$revision, $revisionCreated, $snapshotRoot] = $this->storeRevision(
                 $project,
                 $source,
@@ -61,6 +66,7 @@ final class RepositorySnapshotMaterializer
                 $storageRoot,
                 $fingerprint,
                 $manifest,
+                $expected !== null,
             );
 
             return new ResolvedRepositorySnapshot(
@@ -250,7 +256,7 @@ final class RepositorySnapshotMaterializer
             );
             $this->files->ensureDirectoryExists(dirname($targetPath), 0700, true);
 
-            if ($this->files->put($targetPath, $file['contents'], true) === false) {
+            if ($this->files->put($targetPath, $file['contents'], true) !== $file['size']) {
                 throw RepositoryScanException::preparationFailed();
             }
 
@@ -426,6 +432,7 @@ final class RepositorySnapshotMaterializer
         string $storageRoot,
         string $fingerprint,
         array $manifest,
+        bool $strict,
     ): array {
         $revisionCreated = false;
 
@@ -471,12 +478,32 @@ final class RepositorySnapshotMaterializer
         );
 
         if (is_dir($snapshotRoot)) {
+            if ($strict) {
+                if ($revisionCreated || is_link($snapshotRoot)) {
+                    throw RepositoryScanException::preparationFailed();
+                }
+                $remaining = array_column($manifest, 'hash', 'path');
+                $iterator = new \RecursiveDirectoryIterator($snapshotRoot, \FilesystemIterator::SKIP_DOTS);
+                foreach (new \RecursiveIteratorIterator($iterator) as $file) {
+                    $relative = str_replace(DIRECTORY_SEPARATOR, '/', substr($file->getPathname(), strlen($snapshotRoot) + 1));
+                    if ($file->isLink() || ! $file->isFile() || ! isset($remaining[$relative]) || hash_file('sha256', $file->getPathname()) !== $remaining[$relative]) {
+                        throw RepositoryScanException::preparationFailed();
+                    }
+                    unset($remaining[$relative]);
+                }
+                if ($remaining !== []) {
+                    throw RepositoryScanException::preparationFailed();
+                }
+            }
             $this->files->deleteDirectory($stagingRoot);
         } else {
             $this->files->ensureDirectoryExists(dirname($snapshotRoot), 0700, true);
 
             if (! @rename($stagingRoot, $snapshotRoot)) {
                 throw RepositoryScanException::preparationFailed();
+            }
+            if ($strict && $revisionCreated) {
+                DB::afterRollBack(fn () => $this->files->deleteDirectory($snapshotRoot));
             }
         }
 

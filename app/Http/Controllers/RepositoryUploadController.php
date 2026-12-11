@@ -7,7 +7,8 @@ use App\Models\Project;
 use App\Models\RepositoryUpload;
 use App\Models\User;
 use App\ProjectSources\RepositoryUploadStaging;
-use App\RepositoryScanning\RepositoryFilePolicy;
+use App\ProjectSources\UploadedDirectorySource;
+use App\ProjectSources\UploadManifest;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,21 +17,21 @@ use Illuminate\Support\Facades\DB;
 
 class RepositoryUploadController extends Controller
 {
-    public function store(Project $project, CreateRepositoryUploadRequest $request, RepositoryFilePolicy $policy): JsonResponse
+    public function store(Project $project, CreateRepositoryUploadRequest $request, UploadManifest $validator): JsonResponse
     {
-        $manifest = $request->manifest($policy);
+        $manifest = $validator->validate($request->validated('manifest'));
 
         return DB::transaction(function () use ($project, $request, $manifest): JsonResponse {
             User::query()->lockForUpdate()->findOrFail($project->user_id);
             $key = $request->validated('request_key');
             $upload = RepositoryUpload::query()->where('project_id', $project->id)->where('request_key', $key)->lockForUpdate()->first();
             if ($upload !== null) {
-                abort_if($upload->expires_at->isPast(), 410);
+                abort_if($upload->state !== 'published' && $upload->expires_at->isPast(), 410);
                 abort_if($upload->manifest !== $manifest || $upload->folder !== $request->validated('folder'), 409);
 
                 return $this->progress($upload);
             }
-            abort_if(RepositoryUpload::query()->where('user_id', $project->user_id)->count() >= 4, 429, 'Upload quota reached.');
+            abort_if(RepositoryUpload::query()->where('user_id', $project->user_id)->where('state', '!=', 'published')->count() >= 4, 429, 'Upload quota reached.');
             $upload = RepositoryUpload::query()->create([
                 'project_id' => $project->id, 'user_id' => $project->user_id, 'request_key' => $key,
                 'folder' => $request->validated('folder'), 'manifest' => $manifest, 'received' => [],
@@ -69,7 +70,10 @@ class RepositoryUploadController extends Controller
     public function cancel(Project $project, int $upload, RepositoryUploadStaging $staging): Response
     {
         // Commit expiry first so interrupted cleanup cannot leave a usable partial session.
-        $this->locked($project, $upload, fn ($session) => $session->update(['expires_at' => now()]), allowExpired: true);
+        $this->locked($project, $upload, function ($session) {
+            abort_if($session->state === 'published', 409);
+            $session->update(['expires_at' => now()]);
+        }, allowExpired: true);
 
         return $this->locked($project, $upload, function ($session) use ($staging): Response {
             $staging->remove($session);
@@ -88,7 +92,7 @@ class RepositoryUploadController extends Controller
     {
         return DB::transaction(function () use ($project, $id, $operation, $allowExpired) {
             $upload = RepositoryUpload::query()->where('project_id', $project->id)->lockForUpdate()->findOrFail($id);
-            abort_if(! $allowExpired && $upload->expires_at->isPast(), 410);
+            abort_if(! $allowExpired && $upload->state !== 'published' && $upload->expires_at->isPast(), 410);
 
             return $operation($upload);
         });
@@ -96,6 +100,23 @@ class RepositoryUploadController extends Controller
 
     private function progress(RepositoryUpload $upload, int $status = 200): JsonResponse
     {
-        return response()->json($upload->only(['id', 'state', 'folder', 'manifest', 'received', 'expires_at']), $status);
+        $data = $upload->only(['id', 'state', 'folder', 'manifest', 'received', 'expires_at']);
+        if ($upload->state === 'published') {
+            $data += $upload->only(['project_source_id', 'project_revision_id', 'index_run_id']);
+        }
+
+        return response()->json($data, $status);
+    }
+
+    public function publish(Project $project, int $upload, UploadedDirectorySource $source): JsonResponse
+    {
+        return $this->progress($source->publish($project, $upload));
+    }
+
+    public function disconnect(Project $project, UploadedDirectorySource $source): Response
+    {
+        $source->disconnect($project);
+
+        return response()->noContent();
     }
 }

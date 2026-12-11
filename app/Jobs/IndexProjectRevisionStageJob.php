@@ -3,9 +3,12 @@
 namespace App\Jobs;
 
 use App\Actions\Projects\RunProjectIndexingStage;
+use App\Models\IndexRunStep;
+use App\Models\RepositoryUpload;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\DB;
 
 final class IndexProjectRevisionStageJob implements ShouldBeUnique, ShouldQueue
 {
@@ -21,10 +24,23 @@ final class IndexProjectRevisionStageJob implements ShouldBeUnique, ShouldQueue
         public int $revisionId,
         public int $indexRunId,
         public string $stage,
+        public ?int $uploadId = null,
     ) {}
 
     public function handle(RunProjectIndexingStage $runner): void
     {
+        // A broker acknowledgement can be lost after delivery. Claim this run's
+        // first step once, even if the publisher retries during that window.
+        if (isset($this->uploadId) && ! DB::transaction(function (): bool {
+            $receipt = RepositoryUpload::query()->where('project_revision_id', $this->revisionId)
+                ->where('index_run_id', $this->indexRunId)->lockForUpdate()->findOrFail($this->uploadId);
+            $receipt->update(['enqueued' => true]);
+
+            return IndexRunStep::query()->where('index_run_id', $this->indexRunId)
+                ->where('name', 'scan')->where('status', 'pending')->update(['status' => 'running']) === 1;
+        })) {
+            return;
+        }
         $runner->handle($this->revisionId, $this->indexRunId, $this->stage);
     }
 

@@ -31,6 +31,12 @@ class ProjectSource extends Model
         return $this->hasOne(LocalProjectSource::class);
     }
 
+    /** @return HasOne<RepositoryUpload, $this> */
+    public function activeUpload(): HasOne
+    {
+        return $this->hasOne(RepositoryUpload::class)->where('active', true);
+    }
+
     /** @return HasMany<ProjectRevision, $this> */
     public function revisions(): HasMany
     {

@@ -30,6 +30,7 @@ Route::middleware(['auth', 'verified'])->group(function () {
             Route::get('{upload}', 'show')->whereNumber('upload');
             Route::post('{upload}/files', 'files')->whereNumber('upload');
             Route::post('{upload}/complete', 'complete')->whereNumber('upload');
+            Route::post('{upload}/publish', 'publish')->whereNumber('upload');
             Route::delete('{upload}', 'cancel')->whereNumber('upload');
         });
 
@@ -45,6 +46,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
 
     Route::post('projects/{project}/scan', ProjectScanController::class)
         ->name('projects.scan');
+
+    Route::delete('projects/{project}/sources/uploaded', [RepositoryUploadController::class, 'disconnect'])
+        ->middleware('can:update,project');
 
     Route::prefix('projects/{project}/research/datasets')->name('projects.research.datasets.')->group(function () {
         Route::get('/', [DatasetController::class, 'index'])->name('index');

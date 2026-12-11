@@ -2,8 +2,18 @@
 
 namespace Tests\Feature\Projects;
 
+use App\Actions\Projects\RunProjectIndexingStage;
+use App\CodeChunking\BuildRevisionChunks;
+use App\Inference\OllamaInference;
+use App\Jobs\AnswerRepositoryQuestionJob;
+use App\Jobs\IndexProjectRevisionStageJob;
+use App\Models\IndexRun;
+use App\Models\RepositoryQuestion;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -26,6 +36,8 @@ class RepositoryUploadTest extends TestCase
         parent::setUp();
         Queue::fake();
         Storage::fake('repository_uploads');
+        config(['filesystems.disks.repository_snapshots.root' => Storage::fake('repository_snapshots')->path(''),
+            'codeatlas.local_source_enabled' => false]);
         $this->owner = User::factory()->create();
         $project = $this->owner->projects()->create(['name' => 'Import', 'slug' => 'import']);
         $this->actingAs($this->owner);
@@ -50,6 +62,161 @@ class RepositoryUploadTest extends TestCase
         $files = array_map(fn ($value) => UploadedFile::fake()->createWithContent('ignored.txt', $value), $bytes);
 
         return $this->post($url.'/files', ['files' => $files], ['Accept' => 'application/json']);
+    }
+
+    /** @param array<string,string> $files */
+    private function ready(array $files): string
+    {
+        $this->body['request_key'] = (string) Str::uuid();
+        $this->body['manifest'] = [];
+        foreach ($files as $path => $content) {
+            $this->body['manifest'][] = $this->entry($path, $content);
+        }
+        $url = $this->createUpload();
+        $this->batch($url, array_values($files))->assertOk();
+        $this->postJson($url.'/complete')->assertOk();
+
+        return $url;
+    }
+
+    public function test_publication_indexes_the_captured_revision_and_preserves_ask_evidence(): void
+    {
+        $files = [];
+        foreach (File::allFiles(base_path('tests/Fixtures/Repositories/laravel-orders')) as $file) {
+            $files[$file->getRelativePathname()] = $file->getContents();
+        }
+        $url = $this->ready($files);
+        $receipt = $this->postJson($url.'/publish')->assertOk()->assertJsonPath('state', 'published')->json();
+        $revision = $receipt['project_revision_id'];
+        Storage::disk('repository_uploads')->assertMissing(basename($url).'/0');
+        $same = $this->ready(array_reverse($files));
+        $sameRun = $this->postJson($same.'/publish')->assertOk()->assertJsonPath('project_revision_id', $revision)->json('index_run_id');
+        $new = $this->ready(['README.md' => 'new']);
+        $latest = $this->postJson($new.'/publish')->assertOk()->assertJsonPath('project_source_id', $receipt['project_source_id'])->json();
+        $this->assertNotSame($revision, $latest['project_revision_id']);
+        $this->travel(25)->hours();
+        $this->artisan('repository-uploads:prune')->assertSuccessful();
+        $this->postJson($url.'/publish')->assertExactJson($receipt);
+        $this->deleteJson($url)->assertConflict();
+        $this->assertDatabaseHas('repository_uploads', ['id' => $latest['id'], 'active' => true]);
+        $this->assertDatabaseCount('project_revisions', 2);
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 3);
+        $project = $this->owner->projects()->sole();
+        $this->deleteJson("/projects/$project->id/sources/uploaded")->assertNoContent();
+        $this->assertFalse($project->connectedSources()->exists());
+        foreach ([$receipt['index_run_id'], $sameRun] as $runId) {
+            for ($i = 0; $i < 8; $i++) {
+                $jobs = Queue::pushed(IndexProjectRevisionStageJob::class)->where('indexRunId', $runId)->values();
+                $job = $jobs[$i];
+                $this->assertSame($revision, $job->revisionId);
+                $job->handle(app(RunProjectIndexingStage::class));
+                if ($i === 0) {
+                    $job->handle(app(RunProjectIndexingStage::class));
+                    $this->assertCount(2, Queue::pushed(IndexProjectRevisionStageJob::class)->where('indexRunId', $runId));
+                }
+            }
+        }
+        $this->assertDatabaseHas('index_runs', ['id' => $receipt['index_run_id'], 'status' => 'completed']);
+        $this->assertDatabaseHas('laravel_routes', ['project_revision_id' => $revision, 'name' => 'orders.index']);
+        $this->assertDatabaseHas('laravel_models', ['project_revision_id' => $revision, 'table_name' => 'orders']);
+        foreach (['belongsTo', 'hasMany'] as $relation) {
+            $this->assertDatabaseHas('laravel_model_relations', ['project_revision_id' => $revision, 'relation_type' => $relation]);
+        }
+        $this->assertSame(11, DB::table('database_columns')->where('project_revision_id', $revision)->count());
+        Http::preventStrayRequests();
+        Http::fake([
+            '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']]),
+            '*/api/generate' => Http::response(['model' => 'qwen2.5-coder:1.5b', 'done' => true, 'done_reason' => 'stop', 'response' => 'GET /orders.']),
+        ]);
+        $id = $this->postJson(route('projects.ask.store', $project), [
+            'revision_id' => $revision, 'question' => 'Which route lists orders?', 'model' => 'qwen2.5-coder:1.5b',
+            'idempotency_key' => (string) Str::uuid(),
+        ])->assertAccepted()->json('id');
+        $question = RepositoryQuestion::where('public_id', $id)->sole();
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        $question->refresh();
+        $this->assertSame('completed', $question->status, (string) $question->safe_error);
+        $this->assertContains('routes/web.php', array_column($question->source_chunks, 'path'));
+        $this->getJson(route('projects.ask.show', [$project, $id]))->assertOk()->assertJsonPath('selected_chunks', $question->source_chunks);
+        for ($i = 0; $i < 4; $i++) {
+            $this->body['request_key'] = (string) Str::uuid();
+            $this->createUpload();
+        }
+    }
+
+    public function test_publication_guards_and_recovery(): void
+    {
+        $url = $this->createUpload();
+        $this->postJson($url.'/publish')->assertConflict();
+        $this->travel(25)->hours();
+        $this->postJson($url.'/publish')->assertGone();
+        $url = $this->ready(['src/One.php' => 'one']);
+        $other = $this->owner->projects()->create(['name' => 'other', 'slug' => 'other']);
+        $this->postJson("/projects/$other->id/uploads/".basename($url).'/publish')->assertNotFound();
+        $this->actingAs(User::factory()->create())->postJson($url.'/publish')->assertForbidden();
+        auth()->logout();
+        $this->postJson($url.'/publish')->assertUnauthorized();
+        $this->actingAs($this->owner);
+        $slot = basename($url).'/0';
+        Storage::disk('repository_uploads')->put($slot, 'bad');
+        $this->postJson($url.'/publish')->assertConflict();
+        Storage::disk('repository_uploads')->put($slot, 'one');
+        config(['codeatlas.repository_scan.max_file_size' => 2]);
+        $this->postJson($url.'/publish')->assertUnprocessable();
+        $this->assertDatabaseCount('project_revisions', 0);
+        $this->assertDatabaseCount('project_sources', 0);
+        config(['codeatlas.repository_scan.max_file_size' => 1024]);
+        $queue = Queue::getFacadeRoot();
+        Queue::shouldReceive('pushOn')->once()->andThrow(new \RuntimeException('Offline'));
+        $this->postJson($url.'/publish')->assertStatus(503);
+        $this->assertDatabaseCount('index_runs', 1);
+        Queue::swap($queue);
+        $this->postJson($url.'/publish')->assertOk();
+        $this->postJson($url.'/publish')->assertOk();
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 1);
+        $this->assertDatabaseCount('index_runs', 1);
+    }
+
+    public function test_failed_index_run_creation_rolls_back_only_the_new_snapshot(): void
+    {
+        $first = $this->ready(['first.txt' => 'first']);
+        $this->postJson($first.'/publish')->assertOk();
+        $disk = Storage::disk('repository_snapshots');
+        $original = $disk->allFiles();
+        $this->assertCount(1, $original);
+        $same = $this->ready(['first.txt' => 'first']);
+        $changed = $this->ready(['second.txt' => 'second']);
+        $fail = true;
+        IndexRun::creating(function () use (&$fail) {
+            if ($fail) {
+                throw new \RuntimeException('Simulated indexing run persistence failure');
+            }
+        });
+        foreach ([$same, $changed] as $url) {
+            $this->postJson($url.'/publish')->assertServerError();
+            $this->assertSame($original, $disk->allFiles());
+            $this->assertSame('first', $disk->get($original[0]));
+            $this->getJson($url)->assertJsonPath('state', 'ready');
+        }
+        $fail = false;
+        $this->postJson($changed.'/publish')->assertOk();
+        $this->assertDatabaseCount('index_runs', 2);
+    }
+
+    public function test_local_and_uploaded_connections_require_explicit_disconnection(): void
+    {
+        $project = $this->owner->projects()->sole();
+        config(['codeatlas.local_source_enabled' => true, 'codeatlas.local_source_root' => base_path('tests/Fixtures/Repositories')]);
+        $local = route('projects.sources.local.update', $project);
+        $this->putJson($local, ['path' => 'laravel-orders'])->assertRedirect();
+        $url = $this->ready(['example.txt' => 'example']);
+        $this->postJson($url.'/publish')->assertConflict();
+        $this->deleteJson($local)->assertRedirect();
+        $this->postJson($url.'/publish')->assertOk();
+        $this->putJson($local, ['path' => 'laravel-orders'])->assertUnprocessable();
+        $this->deleteJson("/projects/$project->id/sources/uploaded")->assertNoContent();
+        $this->putJson($local, ['path' => 'laravel-orders'])->assertRedirect();
+        $this->assertDatabaseCount('project_sources', 2);
     }
 
     public function test_verified_batches_retries_and_readiness(): void

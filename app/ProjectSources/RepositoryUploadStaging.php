@@ -49,6 +49,7 @@ final class RepositoryUploadStaging
 
     public function complete(RepositoryUpload $upload): void
     {
+        abort_if($upload->state === 'published', 409);
         abort_if(count($upload->manifest) !== count($upload->received), 409, 'Files are missing.');
         $directory = Storage::disk('repository_uploads')->path((string) $upload->id);
         abort_if(is_link($directory), 409, 'Invalid staging directory.');
@@ -62,20 +63,26 @@ final class RepositoryUploadStaging
 
     public function remove(RepositoryUpload $upload): void
     {
+        abort_if($upload->state === 'published', 409);
+        $this->removeFiles($upload);
+        $upload->delete();
+    }
+
+    public function removeFiles(RepositoryUpload $upload): void
+    {
         $disk = Storage::disk('repository_uploads');
         abort_if(is_link($disk->path((string) $upload->id)), 409, 'Invalid staging directory.');
         $disk->deleteDirectory((string) $upload->id);
-        $upload->delete();
     }
 
     public function prune(): int
     {
-        $ids = RepositoryUpload::query()->where('expires_at', '<=', now())->orderBy('expires_at')->limit(50)->pluck('id');
+        $ids = RepositoryUpload::query()->where('state', '!=', 'published')->where('expires_at', '<=', now())->orderBy('expires_at')->limit(50)->pluck('id');
         $removed = 0;
         foreach ($ids as $id) {
             $removed += DB::transaction(function () use ($id): int {
                 $upload = RepositoryUpload::query()->lockForUpdate()->find($id);
-                if ($upload === null || $upload->expires_at->isFuture()) {
+                if ($upload === null || $upload->state === 'published' || $upload->expires_at->isFuture()) {
                     return 0;
                 }
                 $this->remove($upload);

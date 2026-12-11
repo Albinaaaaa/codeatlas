@@ -14,6 +14,7 @@ use App\ProjectSources\PrepareLocalDirectoryRevision;
 use App\RepositoryScanning\Exceptions\RepositoryScanException;
 use App\RepositoryScanning\RepositoryInventoryScanner;
 use App\RepositoryScanning\RepositoryPreparationIssue;
+use App\RepositoryScanning\ResolvedRepositorySnapshot;
 use Throwable;
 
 final class ScanProjectRepository
@@ -147,6 +148,14 @@ final class ScanProjectRepository
     {
         $source = $this->sourceFor($project);
         $snapshot = $this->prepareLocalDirectory->prepare($project, $source);
+        $run = $this->createIndexRun($project, $snapshot);
+        IndexProjectRevisionStageJob::dispatch($snapshot->revision->id, $run->id, 'scan')->onQueue('indexing');
+
+        return $run;
+    }
+
+    public function createIndexRun(Project $project, ResolvedRepositorySnapshot $snapshot): IndexRun
+    {
         $run = new IndexRun(['status' => 'pending', 'trigger' => 'manual']);
         $run->project()->associate($project);
         $snapshot->revision->indexRuns()->save($run);
@@ -171,8 +180,6 @@ final class ScanProjectRepository
                 'revision_created' => $snapshot->revisionCreated,
             ],
         ]);
-        IndexProjectRevisionStageJob::dispatch($snapshot->revision->id, $run->id, 'scan')
-            ->onQueue('indexing');
 
         return $run->refresh()->load('revision');
     }

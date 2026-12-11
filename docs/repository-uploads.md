@@ -8,6 +8,7 @@ These same-origin web endpoints require an authenticated, verified project owner
 | Upload | POST `/{id}/files`, multipart fields such as `files[0]` and `files[3]` containing raw files | 200 with cumulative progress |
 | Progress | GET `/{id}` | 200 |
 | Complete | POST `/{id}/complete` | 200 after rereading and verifying every staged file |
+| Publish | POST `/{id}/publish` with no body | 200 with the published receipt |
 | Cancel | DELETE `/{id}` | 204 after private staging and the session are removed |
 
 Example creation body (one empty file):
@@ -24,4 +25,14 @@ Send 1–512 files, at most 512 KiB each and 16 MiB combined. A batch contains 1
 
 Creation freezes the manifest in the supplied order. Replay the same project, UUID, label and ordered manifest after a lost response. A changed request with the same key returns 409. In an open session a matching batch can be replayed without increasing progress. Unknown slots, invalid digests, lengths or different bytes return 422. Resume from GET progress after interruption. Incomplete or damaged staging returns 409 on completion. After completion the session is ready, further uploads return 409, and repeating completion verifies the files again. Cancel and recreate a session with damaged accepted bytes.
 
-Open and ready sessions expire 24 hours after creation. Expired items return 410 and can still be cancelled. Cancellation and pruning release the creation key and quota; subsequent item requests return 404. To reclaim expired sessions, periodically invoke `php artisan repository-uploads:prune` (up to 50 per invocation). Expiry is enforced even between cleanup runs. This stage creates no repository source, published revision or scan job.
+Open and ready sessions expire 24 hours after creation. Expired unpublished items return 410 and can still be cancelled. Cancellation and pruning release the creation key and quota; subsequent item requests return 404. To reclaim expired sessions, periodically invoke `php artisan repository-uploads:prune` (up to 50 per invocation).
+
+### Publication
+
+Only an unexpired ready session can transition to published. A conflicting active local source or incomplete session returns 409. Publication checks every staged slot, revalidates the manifest and applies the project's snapshot limits. A binary, skipped or oversized file fails the whole import (422). Changed or missing staged bytes fail verification (409).
+
+The published progress object includes numeric `project_source_id`, `project_revision_id` and `index_run_id`. The source is stable per project. Identical contents reuse its immutable revision, regardless of file order or folder label. Each newly published session gets its own indexing run. Publication records the originating upload ID and display label on a new revision.
+
+The session, source activation, revision and run commit together. After commit the server removes slot files and queues indexing on the captured revision. If enqueueing fails (503), retry the same publish request. A replay returns the original receipt, even after expiry, another import or disconnection. It never switches the active source or creates another run. The first stage claims its run once, including when a queue acknowledgement is lost.
+
+Published receipts retain the creation key and remain available through GET. They consume no outstanding-upload quota. File submission, completion and cancellation of a published session return 409. The expiry command skips published receipts. To disconnect the active uploaded source, send `DELETE /projects/{project}/sources/uploaded` (204). The source history, snapshots, indexing and saved answers remain available. Disconnect the active source explicitly before switching between upload and local directory.
