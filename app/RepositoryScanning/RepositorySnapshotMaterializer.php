@@ -452,7 +452,10 @@ final class RepositorySnapshotMaterializer
                 return $revision;
             }
 
-            $revision = new ProjectRevision(['identifier' => $identifier]);
+            $revision = new ProjectRevision([
+                'identifier' => $identifier,
+                'metadata' => ['source_directory' => $source->local?->path],
+            ]);
             $revision->project()->associate($project);
             $source->revisions()->save($revision);
             $revisionCreated = true;

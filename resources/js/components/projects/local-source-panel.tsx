@@ -613,8 +613,9 @@ function RemoveSourceDialog({ endpoint }: { endpoint: string }) {
                     method="delete"
                     options={{ preserveScroll: true }}
                 >
-                    {({ processing }) => (
+                    {({ processing, errors }) => (
                         <DialogFooter>
+                            <InputError message={Object.values(errors)[0]} />
                             <DialogClose asChild>
                                 <Button type="button" variant="outline">
                                     {t('projects.sources.cancel')}

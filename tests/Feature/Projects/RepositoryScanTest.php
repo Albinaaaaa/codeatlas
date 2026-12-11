@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Projects;
 
+use App\Actions\Projects\ScanProjectRepository;
 use App\CodeChunking\BuildRevisionChunks;
 use App\ContextBuilding\BuildContext;
 use App\Enums\ProjectSourceType;
@@ -16,6 +17,7 @@ use App\Models\ProjectSource;
 use App\Models\RepositoryQuestion;
 use App\Models\User;
 use App\ProjectSources\LocalDirectorySource;
+use App\RepositoryScanning\Exceptions\RepositoryScanException;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
@@ -358,6 +360,7 @@ class RepositoryScanTest extends TestCase
         $user = User::factory()->create();
         $project = $this->createProject($user, 'laravel-orders-workflow');
         app(LocalDirectorySource::class)->connect($project, 'orders');
+        config(['inertia.ssr.enabled' => false]);
         Http::preventStrayRequests();
 
         $this->scan($user, $project)->assertSessionHasNoErrors();
@@ -400,6 +403,7 @@ class RepositoryScanTest extends TestCase
             ->where('overview.statistics.files', 6)->where('overview.statistics.routes', 1)->where('overview.statistics.models', 2));
 
         $queue = Queue::getFacadeRoot();
+        $this->delete(route('projects.sources.local.destroy', $project))->assertSessionHasNoErrors();
         Queue::fake();
         Http::fake(fn (Request $request) => str_ends_with($request->url(), '/api/show')
             ? Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']])
@@ -429,6 +433,32 @@ class RepositoryScanTest extends TestCase
         $symbols = DB::table('code_symbols')->where('project_revision_id', $revision->id)->orderBy('id')->get()->all();
         $preparation = $revision->fresh()->metadata['chunk_preparation'];
         $context = app(BuildContext::class)->build($revision->id, $text, 'keyword', 'qwen2.5-coder:1.5b');
+
+        $directory = app(LocalDirectorySource::class);
+        $directory->connect($project, 'repository');
+        $snapshot = $this->directoryState($this->snapshotRoot($revision));
+        $dataset = DB::table('research_datasets')->insertGetId([
+            'project_id' => $project->id, 'project_revision_id' => $revision->id,
+            'dataset_id' => 'orders', 'dataset_version' => '1', 'split' => 'test', 'questions' => '[]',
+        ]);
+        $this->get(route('projects.show', $project))->assertInertia(fn (Assert $page) => $page
+            ->where('project.source.display_path', 'repository')->where('overview.revision.source_directory', 'orders'));
+        $this->delete(route('projects.sources.local.destroy', $project))->assertSessionHasNoErrors();
+        $this->delete(route('projects.sources.local.destroy', $project))->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('research_datasets', ['id' => $dataset, 'project_revision_id' => $revision->id]);
+        $this->assertSame($snapshot, $this->directoryState($this->snapshotRoot($revision)));
+        $this->get(route('projects.show', $project))->assertInertia(fn (Assert $page) => $page
+            ->where('project.status', 'not_connected')->where('project.source', null)
+            ->where('overview.revision.id', $revision->id)->has('database.columns', 11));
+        $this->get(route('projects.index'))->assertInertia(fn (Assert $page) => $page->where('projects.0.status', 'not_connected'));
+        Queue::fake();
+        $this->scan($user, $project)->assertSessionHasErrors('scan');
+        $this->getJson(route('projects.ask.show', [$project, $question->public_id]))->assertOk()
+            ->assertJsonPath('selected_chunks', $savedQuestion->source_chunks);
+        Queue::assertNothingPushed();
+        Queue::swap($queue);
+        $this->assertSame($answer, $question->fresh()->getAttributes());
+        $this->assertSame($revision->project_source_id, app(LocalDirectorySource::class)->connect($project, 'orders')->id);
 
         $this->scan($user, $project)->assertSessionHasNoErrors();
 
@@ -474,6 +504,25 @@ class RepositoryScanTest extends TestCase
         ];
 
         return array_map(fn (Builder $query): array => $query->get()->map(fn (object $row): array => (array) $row)->all(), $queries);
+    }
+
+    public function test_queued_scan_rechecks_the_connection_before_creating_a_revision(): void
+    {
+        [$user, $project] = $this->connectedProject();
+        Queue::fake();
+        $this->scan($user, $project)->assertSessionHasNoErrors();
+        $job = Queue::pushed(ScanProjectRepositoryJob::class)->sole();
+        app(LocalDirectorySource::class)->disconnect($project);
+
+        try {
+            $job->handle(app(ScanProjectRepository::class));
+            $this->fail('A queued scan started with a disconnected source.');
+        } catch (RepositoryScanException $exception) {
+            $this->assertSame(RepositoryScanException::sourceUnavailable()->getMessage(), $exception->getMessage());
+        }
+
+        $this->assertDatabaseCount('project_revisions', 0);
+        $this->assertDatabaseCount('index_runs', 0);
     }
 
     public function test_scanning_never_modifies_the_original_repository(): void

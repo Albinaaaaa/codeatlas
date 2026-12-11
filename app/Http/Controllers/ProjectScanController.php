@@ -20,6 +20,11 @@ class ProjectScanController extends Controller
 
         try {
             $scanRepository->assertSourceAvailable($project);
+        } catch (RepositoryScanException) {
+            throw ValidationException::withMessages(['scan' => __('ui.projects.scan.connect_first')]);
+        }
+
+        try {
             ScanProjectRepositoryJob::dispatch($project->getKey());
         } catch (RepositoryScanException) {
             throw ValidationException::withMessages([

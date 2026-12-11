@@ -467,10 +467,10 @@ return [
             'save' => 'Connect directory',
             'save_replacement' => 'Save replacement',
             'cancel' => 'Cancel',
-            'remove' => 'Remove source',
-            'remove_title' => 'Remove local source?',
-            'remove_description' => 'This removes the connection from CodeAtlas. The directory and its files will not be changed.',
-            'confirm_remove' => 'Remove source',
+            'remove' => 'Disconnect',
+            'remove_title' => 'Disconnect local directory?',
+            'remove_description' => 'Your directory, snapshots, saved analysis and answers are retained. Reconnect a directory to scan again.',
+            'confirm_remove' => 'Disconnect',
             'validation' => [
                 'not_found' => 'The selected path does not exist in the CodeAtlas environment.',
                 'not_directory' => 'The selected path must be a directory.',
@@ -488,6 +488,7 @@ return [
             'issues' => 'Issues',
             'completed_at' => 'Completed',
             'failed' => 'The repository could not be scanned safely. Check the source and configured limits.',
+            'connect_first' => 'Connect an available local directory before scanning.',
             'status' => [
                 'pending' => 'Pending',
                 'running' => 'Running',

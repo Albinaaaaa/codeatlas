@@ -27,7 +27,7 @@ class ProjectController extends Controller
 
         $projects = $user->projects()
             ->select(['id', 'user_id', 'name', 'slug', 'description', 'created_at'])
-            ->withExists('sources')
+            ->withExists('connectedSources')
             ->latest()
             ->get()
             ->map(fn (Project $project): array => $this->projectData($project));
@@ -62,7 +62,7 @@ class ProjectController extends Controller
     ): Response {
         Gate::authorize('view', $project);
 
-        $project->loadExists('sources');
+        $project->loadExists('connectedSources');
         $localSourceEnabled = $localDirectory->isEnabled();
         $source = $localSourceEnabled
             ? $localDirectory->findFor($project)
@@ -153,8 +153,10 @@ class ProjectController extends Controller
         $startedAt = $run?->getAttribute('started_at');
         $completedAt = $run?->getAttribute('completed_at');
 
+        $metadata = $revision->getAttribute('metadata');
+
         return [
-            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'branch' => $revision->branch, 'commit_hash' => $revision->commit_hash, 'message' => $revision->message],
+            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => is_array($metadata) ? ($metadata['source_directory'] ?? null) : null, 'branch' => $revision->branch, 'commit_hash' => $revision->commit_hash, 'message' => $revision->message],
             'last_analysis' => $run === null ? null : ['status' => $run->status, 'started_at' => $startedAt instanceof Carbon ? $startedAt->toISOString() : null, 'completed_at' => $completedAt instanceof Carbon ? $completedAt->toISOString() : null, 'failure_reason' => $run->failure_reason],
             'profile' => $project->profile()->where('metadata->project_revision_id', $revisionId)->first()?->only(['summary', 'architecture', 'primary_language', 'framework', 'framework_version']),
             'technologies' => $project->technologies()->where('metadata->project_revision_id', $revisionId)->orderBy('category')->orderBy('name')->get(['name', 'category', 'version', 'confidence'])->map(fn ($technology): array => $technology->toArray())->all(),
@@ -181,7 +183,7 @@ class ProjectController extends Controller
             'name' => $project->name,
             'slug' => $project->slug,
             'description' => $project->description,
-            'status' => $project->getAttribute('sources_exists')
+            'status' => $project->getAttribute('connected_sources_exists')
                 ? 'connected'
                 : 'not_connected',
             'created_at' => $project->created_at?->toISOString() ?? '',

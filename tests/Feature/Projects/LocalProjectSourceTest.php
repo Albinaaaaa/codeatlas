@@ -439,7 +439,7 @@ class LocalProjectSourceTest extends TestCase
             ->delete(route('projects.sources.local.destroy', $project))
             ->assertRedirect(route('projects.show', $project));
 
-        $this->assertDatabaseCount('project_sources', 0);
+        $this->assertDatabaseHas('project_sources', ['id' => $source->id, 'project_id' => $project->id]);
         $this->assertDatabaseCount('local_project_sources', 0);
     }
 

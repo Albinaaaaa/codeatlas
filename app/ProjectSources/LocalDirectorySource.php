@@ -27,6 +27,7 @@ final class LocalDirectorySource
         }
 
         return DB::transaction(function () use ($project, $relativePath): ProjectSource {
+            Project::query()->lockForUpdate()->findOrFail($project->id);
             $source = $this->query($project)
                 ->lockForUpdate()
                 ->first();
@@ -55,16 +56,18 @@ final class LocalDirectorySource
     public function disconnect(Project $project): void
     {
         DB::transaction(function () use ($project): void {
+            Project::query()->lockForUpdate()->findOrFail($project->id);
             $this->query($project)
                 ->lockForUpdate()
                 ->first()
-                ?->delete();
+                ?->local()->delete();
         });
     }
 
     public function findFor(Project $project): ?ProjectSource
     {
         return $this->query($project)
+            ->whereHas('local')
             ->with('local')
             ->first();
     }

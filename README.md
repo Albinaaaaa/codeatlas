@@ -117,6 +117,13 @@ rather than storing host or container-specific absolute paths. Docker cannot
 access host directories that were not explicitly mounted when the container was
 created.
 
+Disconnecting a local directory stops new scans. The project retains its source
+identity, private revisions, analysis, Ask history and Research references.
+Ask can still use a captured revision. A queued scan checks the connection when
+it starts, and indexing already bound to a snapshot can finish. Reconnecting
+the same directory and scanning unchanged content reuses the revision and its
+prepared chunks. New revisions record their original workspace-relative directory.
+
 Do not configure `/`, `C:\`, or `D:\` as the workspace. Expose only the parent
 directory containing repositories intended for CodeAtlas. The Docker bind uses
 `create_host_path: false`, so the host workspace must already exist, and it is

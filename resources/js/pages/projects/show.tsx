@@ -62,6 +62,7 @@ type Props = {
     overview: {
         revision: {
             identifier: string;
+            source_directory: string | null;
             branch: string | null;
             commit_hash: string | null;
             message: string | null;
@@ -234,8 +235,8 @@ export default function ProjectsShow({
                                             {t('projects.analysis.source')}
                                         </div>
                                         <div className="break-all">
-                                            {project.source?.display_path ??
-                                                '—'}
+                                            {overview.revision
+                                                .source_directory ?? '—'}
                                         </div>
                                     </div>
                                     <div className="min-w-0">
