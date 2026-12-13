@@ -107,8 +107,12 @@ class EvaluationExportTest extends TestCase
         $this->assertArrayNotHasKey('payload', $saved->toArray());
         $this->assertStringNotContainsString('рецензент', DB::table('thesis_answer_evaluations')->value('payload'));
         foreach ($results['files'] as $file) {
-            $this->assertStringStartsWith($this->exportRoot.'/', $file);
-            $this->assertSame(0, fileperms($file) & 0077);
+            $this->assertStringStartsWith($this->exportRoot.DIRECTORY_SEPARATOR, $file);
+            $this->assertFileExists($file);
+            // Windows fileperms() synthesizes POSIX bits and cannot describe NTFS ACLs.
+            if (PHP_OS_FAMILY !== 'Windows') {
+                $this->assertSame(0, fileperms($file) & 0077);
+            }
         }
     }
 
@@ -314,7 +318,7 @@ class EvaluationExportTest extends TestCase
         $this->assertSame('', $decoded[0]['missing']);
     }
 
-    public function test_public_served_and_symlinked_output_paths_are_rejected(): void
+    public function test_unsafe_export_settings_and_invalid_command_arguments_are_rejected(): void
     {
         $files = app(ResearchFiles::class);
         foreach ([['root' => storage_path('app/public')], ['serve' => true], ['visibility' => 'public'],
@@ -330,9 +334,17 @@ class EvaluationExportTest extends TestCase
                 config(['filesystems.disks.thesis_research' => $original]);
             }
         }
+        $this->assertSame(1, Artisan::call('thesis:grade:export', ['experimentId' => 'invalid']));
+        $this->assertSame(1, Artisan::call('thesis:grade:export', ['experimentId' => str_repeat('a', 64), '--seed' => -1]));
+        $this->assertSame(1, Artisan::call('thesis:results:export', ['experimentId' => str_repeat('a', 64), '--repetitions' => 0]));
+    }
+
+    public function test_symlinked_output_paths_are_rejected(): void
+    {
+        $files = app(ResearchFiles::class);
         File::makeDirectory($this->exportRoot, 0700, true);
         $link = $this->exportRoot.'/link';
-        $this->assertTrue(symlink(storage_path('app/public'), $link));
+        $this->createTestSymlink(storage_path('app/public'), $link);
         config(['filesystems.disks.thesis_research.root' => $link]);
         try {
             $files->write(str_repeat('a', 64), 'results', ['raw.json' => 'private']);
@@ -340,7 +352,7 @@ class EvaluationExportTest extends TestCase
         } catch (InvalidArgumentException) {
             $this->assertTrue(true);
         } finally {
-            unlink($link);
+            PHP_OS_FAMILY === 'Windows' ? rmdir($link) : unlink($link);
         }
         config(['filesystems.disks.thesis_research.root' => $this->exportRoot]);
         $link = $this->exportRoot.'/results';
@@ -351,11 +363,8 @@ class EvaluationExportTest extends TestCase
         } catch (InvalidArgumentException) {
             $this->assertTrue(true);
         } finally {
-            unlink($link);
+            PHP_OS_FAMILY === 'Windows' ? rmdir($link) : unlink($link);
         }
-        $this->assertSame(1, Artisan::call('thesis:grade:export', ['experimentId' => 'invalid']));
-        $this->assertSame(1, Artisan::call('thesis:grade:export', ['experimentId' => str_repeat('a', 64), '--seed' => -1]));
-        $this->assertSame(1, Artisan::call('thesis:results:export', ['experimentId' => str_repeat('a', 64), '--repetitions' => 0]));
     }
 
     /** @return array<string, mixed> */

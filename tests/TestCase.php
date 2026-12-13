@@ -2,6 +2,7 @@
 
 namespace Tests;
 
+use ErrorException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Laravel\Fortify\Features;
@@ -30,6 +31,19 @@ abstract class TestCase extends BaseTestCase
 
         if ($database?->name !== 'codeatlas_test') {
             throw new RuntimeException('The connected database is not codeatlas_test. Refusing to run database migrations.');
+        }
+    }
+
+    protected function createTestSymlink(string $target, string $link): void
+    {
+        try {
+            $this->assertTrue(symlink($target, $link));
+        } catch (ErrorException $exception) {
+            if (PHP_OS_FAMILY === 'Windows' && $exception->getMessage() === 'symlink(): Permission denied') {
+                $this->markTestSkipped('Windows denied permission to create a symbolic link.');
+            }
+
+            throw $exception;
         }
     }
 

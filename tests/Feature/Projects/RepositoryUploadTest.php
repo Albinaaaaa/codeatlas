@@ -84,7 +84,7 @@ class RepositoryUploadTest extends TestCase
     {
         $files = [];
         foreach (File::allFiles(base_path('tests/Fixtures/Repositories/laravel-orders')) as $file) {
-            $files[$file->getRelativePathname()] = $file->getContents();
+            $files[str_replace(DIRECTORY_SEPARATOR, '/', $file->getRelativePathname())] = $file->getContents();
         }
         $url = $this->ready($files);
         $receipt = $this->postJson($url.'/publish')->assertOk()->assertJsonPath('state', 'published')->json();

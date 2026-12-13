@@ -252,7 +252,7 @@ class CodeChunkingTest extends TestCase
         } else {
             Storage::disk('repository_snapshots')->put('outside.php', '<?php echo 1;');
             unlink($root.'/a.php');
-            $this->assertTrue(symlink(Storage::disk('repository_snapshots')->path('outside.php'), $root.'/a.php'));
+            $this->createTestSymlink(Storage::disk('repository_snapshots')->path('outside.php'), $root.'/a.php');
         }
         $this->expectException(RuntimeException::class);
         $builder->ensurePrepared($revision->id);
@@ -311,7 +311,7 @@ class CodeChunkingTest extends TestCase
         $disk = Storage::disk('repository_snapshots');
         $disk->put('outside.php', '<?php echo 1;');
         unlink($root.'/a.php');
-        $this->assertTrue(symlink($disk->path('outside.php'), $root.'/a.php'));
+        $this->createTestSymlink($disk->path('outside.php'), $root.'/a.php');
         $this->artisan('thesis:build-chunks', ['revisionId' => $revision->id])
             ->expectsOutputToContain('must not contain symbolic links')->assertFailed();
         $this->assertDatabaseCount('code_chunks', 0);

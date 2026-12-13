@@ -107,12 +107,17 @@ class DatasetValidatorTest extends TestCase
         $this->assertSame(1, app(DatasetValidator::class)->validate($fixture['path'])['invalid']);
     }
 
-    public function test_symbolic_links_and_malformed_or_empty_jsonl_are_rejected(): void
+    public function test_symbolic_links_are_rejected(): void
     {
         $fixture = $this->researchFixture();
         unlink($fixture['root'].'/answer.php');
-        $this->assertTrue(symlink(base_path('tests/Fixtures/ResearchDataset/repository/answer.php'), $fixture['root'].'/answer.php'));
+        $this->createTestSymlink(base_path('tests/Fixtures/ResearchDataset/repository/answer.php'), $fixture['root'].'/answer.php');
         $this->assertSame(1, app(DatasetValidator::class)->validate($fixture['path'])['invalid']);
+    }
+
+    public function test_malformed_or_empty_jsonl_is_rejected(): void
+    {
+        $fixture = $this->researchFixture();
         foreach (['', "\n", "not JSON\n", "[]\n", "{\"question\":\"\xFF\"}\n"] as $raw) {
             file_put_contents($fixture['path'], $raw);
             $this->assertSame(1, Artisan::call('thesis:dataset:validate', ['path' => $fixture['path']]));

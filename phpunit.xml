@@ -20,6 +20,12 @@
     <php>
         <!-- Docker exports these into $_SERVER, which Laravel reads before $_ENV. -->
         <server name="APP_ENV" value="testing"/>
+        <server name="GITHUB_APP_ID" value=""/>
+        <server name="GITHUB_APP_SLUG" value=""/>
+        <server name="GITHUB_APP_CLIENT_ID" value=""/>
+        <server name="GITHUB_APP_CLIENT_SECRET" value=""/>
+        <server name="GITHUB_APP_PRIVATE_KEY_PATH" value=""/>
+        <server name="GITHUB_APP_CALLBACK_URL" value=""/>
         <server name="DB_CONNECTION" value="pgsql"/>
         <server name="DB_DATABASE" value="codeatlas_test"/>
         <server name="DB_URL" value=""/>
