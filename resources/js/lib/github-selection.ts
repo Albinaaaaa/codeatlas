@@ -18,3 +18,18 @@ export function searchRepositories(repositories: Repository[], query: string) {
 export function defaultBranch(branches: string[], preferred: string | null) {
     return preferred && branches.includes(preferred) ? preferred : '';
 }
+
+export function importErrorKey(code: string) {
+    switch (code) {
+        case '413':
+            return 'import_limit';
+        case '422':
+            return 'invalid_archive';
+        case '504':
+            return 'timeout';
+        case '409':
+            return 'busy';
+        default:
+            return null;
+    }
+}

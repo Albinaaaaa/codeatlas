@@ -92,13 +92,21 @@ class ProjectController extends Controller
             $uploaded = ['type' => 'uploaded_directory', 'id' => $upload->project_source_id, 'folder' => $upload->folder,
                 'revision_id' => $upload->project_revision_id, 'run_id' => $latestRun->id, 'scan' => $this->scanData($latestRun)];
         }
+        $remote = $project->githubSource();
+        $connected = null;
+        if ($remote !== null) {
+            $info = $remote->getAttribute('metadata');
+            $latestRun = $project->indexRuns()->with(['revision', 'steps'])->findOrFail($info['run_id']);
+            $connected = ['type' => $remote->type, 'id' => $remote->id, 'status' => $latestRun->status]
+                + array_intersect_key($info, array_flip(['full_name', 'visibility', 'branch', 'sha', 'accepted', 'excluded', 'run_id', 'revision_id']));
+        }
         $revision = $latestRun->revision ?? ($source === null ? $project->revisions()->latest('id')->first() : null);
 
         return Inertia::render('projects/show', [
             'github' => fn () => $github->picker($project),
             'project' => [
                 ...$this->projectData($project),
-                'source' => $uploaded ?? ($source?->local === null
+                'source' => $connected ?? $uploaded ?? ($source?->local === null
                     ? null
                     : [
                         'id' => $source->id,
@@ -132,12 +140,15 @@ class ProjectController extends Controller
             'models' => fn () => $this->modelsFor($project, $revision?->id),
             'asyncStructure' => [],
             'database' => fn () => $this->databaseFor($project, $revision?->id),
-            'overview' => fn () => $this->overviewFor($project, $revision),
+            'overview' => fn () => $this->overviewFor($project, $revision, $connected),
         ]);
     }
 
-    /** @return array<string, mixed> */
-    private function overviewFor(Project $project, ?ProjectRevision $revision): array
+    /**
+     * @param  array<string,mixed>|null  $github
+     * @return array<string, mixed>
+     */
+    private function overviewFor(Project $project, ?ProjectRevision $revision, ?array $github): array
     {
         if ($revision === null) {
             return [
@@ -179,7 +190,7 @@ class ProjectController extends Controller
         $metadata = $revision->getAttribute('metadata');
 
         return [
-            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => is_array($metadata) ? ($metadata['source_directory'] ?? $metadata['upload']['folder'] ?? null) : null, 'branch' => $revision->branch, 'commit_hash' => $revision->commit_hash, 'message' => $revision->message],
+            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => $github['full_name'] ?? (is_array($metadata) ? ($metadata['source_directory'] ?? $metadata['upload']['folder'] ?? null) : null), 'branch' => $github['branch'] ?? $revision->branch, 'commit_hash' => $github['sha'] ?? $revision->commit_hash, 'message' => $revision->message],
             'last_analysis' => $run === null ? null : ['status' => $run->status, 'started_at' => $startedAt instanceof Carbon ? $startedAt->toISOString() : null, 'completed_at' => $completedAt instanceof Carbon ? $completedAt->toISOString() : null, 'failure_reason' => $run->failure_reason],
             'profile' => $project->profile()->where('metadata->project_revision_id', $revisionId)->first()?->only(['summary', 'architecture', 'primary_language', 'framework', 'framework_version']),
             'technologies' => $project->technologies()->where('metadata->project_revision_id', $revisionId)->orderBy('category')->orderBy('name')->get(['name', 'category', 'version', 'confidence'])->map(fn ($technology): array => $technology->toArray())->all(),

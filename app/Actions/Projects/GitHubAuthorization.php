@@ -3,7 +3,9 @@
 namespace App\Actions\Projects;
 
 use App\GitHub\GitHubApp;
+use App\GitHub\GitHubArchive;
 use App\Models\Project;
+use App\ProjectSources\GitHubRepositorySource;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -156,11 +158,7 @@ final class GitHubAuthorization
 
         $token = $context['token'];
         try {
-            $installation = array_find($this->app->installations($token), fn ($item) => $item['id'] === $installationId);
-            if ($installation === null) {
-                throw new RuntimeException('Installation unavailable.', 404);
-            }
-            $repositories = $this->app->repositories($token, $installation, $repositoryId);
+            $repositories = $this->repositories($token, $installationId, $repositoryId);
             if ($repositoryId === null) {
                 $result = ['repositories' => $repositories];
             } elseif ($repositories === []) {
@@ -212,11 +210,78 @@ final class GitHubAuthorization
         return $result;
     }
 
+    /** @return array<int,array<string,mixed>> */
+    private function repositories(#[SensitiveParameter] string $token, int $installationId, ?int $repositoryId, ?float $deadline = null): array
+    {
+        $installation = array_find($this->app->installations($token, $deadline), fn ($item) => $item['id'] === $installationId);
+        if ($installation === null) {
+            throw new RuntimeException('Installation unavailable.', 404);
+        }
+
+        return $this->app->repositories($token, $installation, $repositoryId, $deadline);
+    }
+
+    public function import(Project $project, string $id, GitHubArchive $archive, GitHubRepositorySource $source): void
+    {
+        $lock = Cache::lock("github:import:{$project->id}", 90);
+        if (! $lock->get()) {
+            throw new RuntimeException('Import busy.', 409);
+        }
+        try {
+            $this->ensureNoSource($project);
+            $context = $this->context($project);
+            $selection = $context['selection'] ?? null;
+            if (! $this->app->available() || ! $selection || $selection['project_id'] !== $project->id || ! hash_equals($context['version'], $id)) {
+                throw new RuntimeException('Selection expired.', 410);
+            }
+            $deadline = microtime(true) + min(45, config('codeatlas.github_import.seconds'), $context['expires_at'] - now()->timestamp);
+            $verify = function () use ($project, $id, $deadline) {
+                if (($this->context($project)['version'] ?? null) !== $id) {
+                    throw new RuntimeException('Selection expired.', 410);
+                }
+                GitHubArchive::remaining($deadline);
+            };
+            $repo = function () use ($selection, $context, $deadline, $verify) {
+                $verify();
+                $current = $this->repositories($context['token'], $selection['installation_id'], $selection['repository_id'], $deadline);
+                $verify();
+
+                return $current[0] ?? throw new RuntimeException('Access removed.', 404);
+            };
+            $name = $repo()['full_name'];
+            $archive->stage($project, $context['token'], $name, $selection['sha'], $deadline, function ($tree, $manifest, $excluded) use ($project, $selection, $repo, $name, $verify, $source, $context) {
+                $fresh = $repo();
+                if ($fresh['full_name'] !== $name) {
+                    throw new RuntimeException('Repository moved during import.', 404);
+                }
+                Cache::lock($this->key("lock:{$project->id}"), 60)->block(2, function () use ($project, $selection, $fresh, $tree, $manifest, $excluded, $verify, $source, $context) {
+                    $source->publish($project, $fresh + $selection, $tree, $manifest, $excluded, $verify);
+                    Cache::forget($context['binding']);
+                });
+            });
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 401) {
+                Cache::lock($this->key("lock:{$project->id}"), 5)->block(2, function () use ($project, $id) {
+                    if (($this->context($project)['version'] ?? null) === $id) {
+                        Cache::forget($this->key("context:{$project->id}"));
+                    }
+                });
+                throw new RuntimeException('Authorization revoked.', 410);
+            }
+            throw $e;
+        } finally {
+            $lock->release();
+        }
+    }
+
     /** @return array<string,mixed> */
     public function picker(Project $project): array
     {
         $available = ! $project->getAttribute('connected_sources_exists') && $this->app->available();
         $context = $available ? $this->context($project) : null;
+        if (isset($context['selection'])) {
+            $context['selection']['selection_id'] = $context['version'];
+        }
 
         return [
             'start' => $available ? route('projects.github.start', $project) : null,

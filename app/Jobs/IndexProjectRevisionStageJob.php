@@ -20,21 +20,28 @@ final class IndexProjectRevisionStageJob implements ShouldBeUnique, ShouldQueue
 
     public bool $failOnTimeout = true;
 
+    public bool $claimScan = false;
+
     public function __construct(
         public int $revisionId,
         public int $indexRunId,
         public string $stage,
         public ?int $uploadId = null,
-    ) {}
+        bool $claimScan = false,
+    ) {
+        $this->claimScan = $claimScan;
+    }
 
     public function handle(RunProjectIndexingStage $runner): void
     {
         // A broker acknowledgement can be lost after delivery. Claim this run's
         // first step once, even if the publisher retries during that window.
-        if (isset($this->uploadId) && ! DB::transaction(function (): bool {
-            $receipt = RepositoryUpload::query()->where('project_revision_id', $this->revisionId)
-                ->where('index_run_id', $this->indexRunId)->lockForUpdate()->findOrFail($this->uploadId);
-            $receipt->update(['enqueued' => true]);
+        if ((isset($this->uploadId) || $this->claimScan) && ! DB::transaction(function (): bool {
+            if (isset($this->uploadId)) {
+                $receipt = RepositoryUpload::query()->where('project_revision_id', $this->revisionId)
+                    ->where('index_run_id', $this->indexRunId)->lockForUpdate()->findOrFail($this->uploadId);
+                $receipt->update(['enqueued' => true]);
+            }
 
             return IndexRunStep::query()->where('index_run_id', $this->indexRunId)
                 ->where('name', 'scan')->where('status', 'pending')->update(['status' => 'running']) === 1;

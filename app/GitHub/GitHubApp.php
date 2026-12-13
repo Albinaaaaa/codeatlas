@@ -117,12 +117,12 @@ final class GitHubApp
     }
 
     /** @return list<array{id:int,login:string,type:string}> */
-    public function installations(#[SensitiveParameter] string $token): array
+    public function installations(#[SensitiveParameter] string $token, ?float $deadline = null): array
     {
         $installations = [];
         $seen = 0;
         for ($page = 1; $page <= 100; $page++) {
-            $data = $this->request("/user/installations?per_page=100&page={$page}", $token);
+            $data = $this->request("/user/installations?per_page=100&page={$page}", $token, deadline: $deadline);
             $items = $data['installations'] ?? null;
             if (! is_array($items) || ! array_is_list($items) || ! is_int($data['total_count'] ?? null) || $data['total_count'] < 0) {
                 break;
@@ -152,12 +152,12 @@ final class GitHubApp
      * @param  array{id:int,login:string,type:string}  $installation
      * @return list<array{id:int,owner:string,name:string,full_name:string,visibility:string,default_branch:?string}>
      */
-    public function repositories(#[SensitiveParameter] string $token, array $installation, ?int $wanted = null): array
+    public function repositories(#[SensitiveParameter] string $token, array $installation, ?int $wanted = null, ?float $deadline = null): array
     {
         $repositories = [];
         $seen = 0;
         for ($page = 1; $page <= 20; $page++) {
-            $data = $this->request("/user/installations/{$installation['id']}/repositories?per_page=100&page={$page}", $token);
+            $data = $this->request("/user/installations/{$installation['id']}/repositories?per_page=100&page={$page}", $token, deadline: $deadline);
             $items = $data['repositories'] ?? null;
             if (! is_array($items) || ! array_is_list($items) || ! is_int($data['total_count'] ?? null)
                 || $data['total_count'] < 0 || count($items) > 100) {
@@ -246,9 +246,10 @@ final class GitHubApp
      *
      * @return array<array-key,mixed>
      */
-    private function request(string $path, #[SensitiveParameter] ?string $token, #[SensitiveParameter] ?array $body = null, ?bool &$next = null): array
+    private function request(string $path, #[SensitiveParameter] ?string $token, #[SensitiveParameter] ?array $body = null, ?bool &$next = null, ?float $deadline = null): array
     {
-        $client = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()->withUserAgent('CodeAtlas');
+        $timeout = $deadline === null ? 10 : GitHubArchive::remaining($deadline);
+        $client = Http::connectTimeout(min(3, $timeout))->timeout(min(10, $timeout))->withoutRedirecting()->withUserAgent('CodeAtlas');
         try {
             if ($token === null) {
                 $response = $client->acceptJson()->asForm()->post('https://github.com'.$path, $body);

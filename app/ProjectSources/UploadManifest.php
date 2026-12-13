@@ -55,26 +55,33 @@ final class UploadManifest
             if ($this->policy->excludesFile($path)) {
                 throw $error();
             }
-            $prefix = '';
-            foreach (explode('/', $path) as $segment) {
-                if (! preg_match('/\A[A-Za-z0-9._@+() -]+\z/', $segment)
-                    || trim($segment) !== $segment || str_ends_with($segment, '.')
-                    || preg_match('/\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i', $segment)) {
-                    throw $error();
-                }
-                $prefix = $prefix === '' ? $segment : $prefix.'/'.$segment;
-                $key = strtolower($prefix);
-                $directory = $prefix !== $path;
-                if (isset($destinations[$key]) && (! $directory || $destinations[$key] !== $prefix)) {
-                    throw $error();
-                }
-                $destinations[$key] = $directory ? $prefix : false;
-            }
+            self::registerPath($path, false, $destinations, "manifest.$index.path");
         }
         if (array_sum(array_column($manifest, 'size')) > self::TOTAL_BYTES) {
             throw ValidationException::withMessages(['manifest' => 'Session exceeds 16 MiB.']);
         }
 
         return $manifest;
+    }
+
+    /** @param array<string|int,string|false> $destinations */
+    public static function registerPath(string $path, bool $isDirectory, array &$destinations, string $field = 'path'): void
+    {
+        $error = fn () => ValidationException::withMessages([$field => 'Excluded, ambiguous or invalid repository path.']);
+        $prefix = '';
+        foreach (explode('/', $path) as $segment) {
+            if (! preg_match('/\A[A-Za-z0-9._@+() -]+\z/', $segment)
+                || trim($segment) !== $segment || str_ends_with($segment, '.')
+                || preg_match('/\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i', $segment)) {
+                throw $error();
+            }
+            $prefix = $prefix === '' ? $segment : $prefix.'/'.$segment;
+            $key = strtolower($prefix);
+            $directory = $isDirectory || $prefix !== $path;
+            if (isset($destinations[$key]) && (! $directory || $destinations[$key] !== $prefix)) {
+                throw $error();
+            }
+            $destinations[$key] = $directory ? $prefix : false;
+        }
     }
 }

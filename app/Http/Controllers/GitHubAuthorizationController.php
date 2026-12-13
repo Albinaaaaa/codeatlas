@@ -3,13 +3,17 @@
 namespace App\Http\Controllers;
 
 use App\Actions\Projects\GitHubAuthorization;
+use App\GitHub\GitHubArchive;
 use App\Models\Project;
+use App\ProjectSources\GitHubRepositorySource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 class GitHubAuthorizationController extends Controller
 {
@@ -59,6 +63,35 @@ class GitHubAuthorizationController extends Controller
 
             return response()->json(['error' => 'github'], $status);
         }
+    }
+
+    public function import(Request $request, Project $project, GitHubAuthorization $authorization, GitHubArchive $archive, GitHubRepositorySource $source): Response
+    {
+        $id = $request->input('selection_id');
+        if (array_keys($request->all()) !== ['selection_id'] || ! is_string($id) || ! preg_match('/^[a-f0-9]{32}$/D', $id)) {
+            return response()->json(['error' => 'invalid'], 422);
+        }
+        try {
+            $authorization->import($project, $id, $archive, $source);
+
+            return response()->noContent();
+        } catch (Throwable $e) {
+            // Transport and filesystem exceptions may contain signed URLs or private paths.
+            $status = match (true) {
+                $e instanceof ValidationException => 422,
+                in_array($e->getCode(), [403, 404, 409, 410, 413, 422, 429, 504], true) => $e->getCode(),
+                default => 502,
+            };
+
+            return response()->json(['error' => 'import'], $status);
+        }
+    }
+
+    public function disconnect(Project $project, int $run, GitHubRepositorySource $source): Response
+    {
+        $source->disconnect($project, $run);
+
+        return response()->noContent();
     }
 
     public function cancel(Project $project, GitHubAuthorization $authorization): Response

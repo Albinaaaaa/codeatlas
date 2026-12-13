@@ -63,6 +63,9 @@ final class RunProjectIndexingStage
                 $run->update(['status' => 'completed', 'completed_at' => now()]);
             }
         } catch (Throwable $exception) {
+            if ($revision->getAttribute('metadata')['redact_index_errors'] ?? false) {
+                $exception = new RuntimeException('Indexing stage failed.');
+            }
             $reason = $exception->getMessage() !== '' ? $exception->getMessage() : 'Indexing stage failed.';
             $step->update(['status' => 'failed', 'completed_at' => now(), 'failure_reason' => $reason]);
             $run->update(['status' => 'failed', 'completed_at' => now(), 'failure_reason' => $reason]);

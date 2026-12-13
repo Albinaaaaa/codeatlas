@@ -6,12 +6,17 @@ import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { useTranslations } from '@/hooks/use-translations';
 import { ImportError, request } from '@/lib/folder-import';
-import { defaultBranch, searchRepositories } from '@/lib/github-selection';
+import {
+    importErrorKey,
+    defaultBranch,
+    searchRepositories,
+} from '@/lib/github-selection';
 import type { Repository } from '@/lib/github-selection';
 
 type Selection = Pick<Repository, 'full_name' | 'visibility'> & {
     branch: string;
     sha: string;
+    selection_id: string;
 };
 
 type Account = {
@@ -205,6 +210,30 @@ export default function GitHubPicker({
             router.reload({ only: ['github'], onFinish: () => setBusy('') });
         } catch (e) {
             setError(errorKey(e));
+            setBusy('');
+        }
+    }
+
+    async function importSelection(id: string) {
+        if (busy) {
+            return;
+        }
+
+        setError('');
+        setBusy('importing');
+
+        try {
+            await request(
+                base + '/import',
+                'POST',
+                JSON.stringify({ selection_id: id }),
+            );
+            router.reload({ onFinish: () => setBusy('') });
+        } catch (e) {
+            setError(
+                (e instanceof ImportError ? importErrorKey(e.code) : null) ??
+                    errorKey(e),
+            );
             setBusy('');
         }
     }
@@ -424,6 +453,15 @@ export default function GitHubPicker({
                             {selection.sha.slice(0, 12)}
                         </code>
                     </p>
+                    <Button
+                        type="button"
+                        disabled={!!busy}
+                        onClick={() =>
+                            void importSelection(selection.selection_id)
+                        }
+                    >
+                        {message('import')}
+                    </Button>
                 </section>
             );
         }
@@ -492,7 +530,7 @@ export default function GitHubPicker({
                     {message(busy)}
                 </p>
             )}
-            <p className="text-muted-foreground">{message('next')}</p>
+            <p className="text-muted-foreground">{message('snapshot')}</p>
             <div className="flex flex-wrap gap-2">
                 {start && (
                     <Button

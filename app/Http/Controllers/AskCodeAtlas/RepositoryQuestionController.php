@@ -28,8 +28,10 @@ class RepositoryQuestionController extends Controller
         assert($user instanceof User);
         $recovery->handle($user->id, $project->id);
 
+        $active = $project->pinnedRevisionId();
         $revisions = ProjectRevision::query()->where('project_id', $project->id)
             ->whereHas('indexRuns', fn ($query) => $query->where('project_id', $project->id)->where('status', 'completed'))
+            ->when($active, fn ($query) => $query->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$active]))
             ->latest('id')->get()->filter(fn (ProjectRevision $revision): bool => $this->fingerprint($revision) !== null)
             ->map(fn (ProjectRevision $revision): array => [
                 'id' => $revision->id,

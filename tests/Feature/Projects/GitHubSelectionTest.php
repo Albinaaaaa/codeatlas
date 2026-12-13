@@ -2,22 +2,31 @@
 
 namespace Tests\Feature\Projects;
 
+use App\Actions\Projects\RunProjectIndexingStage;
+use App\CodeChunking\BuildRevisionChunks;
 use App\Enums\ProjectSourceType;
+use App\Inference\OllamaInference;
+use App\Jobs\AnswerRepositoryQuestionJob;
+use App\Jobs\IndexProjectRevisionStageJob;
 use App\Models\LocalProjectSource;
 use App\Models\Project;
+use App\Models\RepositoryQuestion;
 use App\Models\User;
 use Illuminate\Http\Client\Request;
 use Illuminate\Http\Client\ResponseSequence;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\ConfiguresGitHub;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
+use ZipArchive;
 
 class GitHubSelectionTest extends TestCase
 {
@@ -54,7 +63,7 @@ class GitHubSelectionTest extends TestCase
         $response = $this->post($this->base.'/authorize')->assertRedirect();
         $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
         parse_str(parse_url($response->headers->get('Location'), PHP_URL_QUERY), $params);
-        $this->api = Http::fakeSequence()
+        $this->api = Http::fakeSequence('https://*github.com/*')
             ->push(['access_token' => 'user-token-marker', 'expires_in' => $lifetime, 'refresh_token' => 'refresh-marker'])
             ->push(['id' => 75, 'login' => 'alice'])->push(self::INSTALLATIONS);
         $this->get(route('github.callback', ['state' => $params['state'], 'code' => 'temporary']))->assertRedirectToRoute('projects.show', $this->project);
@@ -264,5 +273,252 @@ class GitHubSelectionTest extends TestCase
             $this->assertFalse(Cache::has($this->key));
         }
         Http::assertSentCount(5);
+    }
+
+    private function confirmImport(string $sha = self::SHA): array
+    {
+        $this->choose();
+        $this->access()->push(['name' => self::CHOICE['branch'], 'commit' => ['sha' => $sha]]);
+        $this->postJson($this->base.'/confirm', self::CHOICE)->assertOk();
+
+        return ['selection_id' => json_decode(Crypt::decryptString(Cache::get($this->key)), true)['version']];
+    }
+
+    private function archive(array $files, string $sha = self::SHA): string
+    {
+        $file = tempnam(sys_get_temp_dir(), 'zip');
+        $zip = new ZipArchive;
+        $zip->open($file, ZipArchive::OVERWRITE);
+        $zip->setArchiveComment($sha);
+        $zip->addEmptyDir('alice-payment-1234');
+        foreach ($files as $path => $content) {
+            $name = 'alice-payment-1234/'.$path;
+            $zip->addFromString($name, $content);
+            if ($path === 'link') {
+                $zip->setExternalAttributesName($name, ZipArchive::OPSYS_UNIX, 0120777 << 16);
+            }
+        }
+        $zip->close();
+        $body = file_get_contents($file);
+        unlink($file);
+
+        return $body;
+    }
+
+    private function download(string $body, string $sha = self::SHA): void
+    {
+        $repo = $this->repo(name: 'moved');
+        $this->access($repo)->push('', 302, ['Location' => "https://codeload.github.com/alice/moved/legacy.zip/$sha?token=url-marker"])->push($body);
+        $this->access($repo);
+    }
+
+    private function prepareImport(): array
+    {
+        Queue::fake();
+        config(['filesystems.disks.repository_snapshots.root' => Storage::fake('repository_snapshots')->path('')]);
+        Storage::fake('repository_uploads');
+        $this->authorizeGitHub();
+
+        return $this->confirmImport();
+    }
+
+    public function test_pinned_archive_indexes_the_snapshot_and_answers_from_its_chunks(): void
+    {
+        $id = $this->prepareImport();
+        $files = ['vendor/x.php' => 'excluded', '.env' => 'private', 'x.pem' => 'key', 'data.bin' => "x\0y", 'link' => '../../secret'];
+        foreach (File::allFiles(base_path('tests/Fixtures/Repositories/laravel-orders')) as $file) {
+            $files[str_replace(DIRECTORY_SEPARATOR, '/', $file->getRelativePathname())] = $file->getContents();
+        }
+        $this->download($this->archive($files));
+        $this->postJson($this->base.'/import', $id)->assertNoContent();
+        $this->assertFalse(Cache::has($this->key));
+        $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
+        Http::assertSent(fn (Request $r) => $r->url() === 'https://api.github.com/repos/alice/moved/zipball/'.self::SHA && $r->hasHeader('Authorization', 'Bearer user-token-marker'));
+        Http::assertSent(fn (Request $r) => str_starts_with($r->url(), 'https://codeload.github.com/') && ! $r->hasHeader('Authorization'));
+        $this->postJson($this->base.'/import', $id)->assertConflict();
+        $this->assertDatabaseCount('repository_uploads', 0);
+        $revision = $this->project->revisions()->sole()->id;
+        $this->get(route('projects.show', $this->project))->assertDontSee('user-token-marker')->assertDontSee('url-marker')
+            ->assertInertia(fn (Assert $page) => $page->where('project.source.full_name', 'alice/moved')->where('project.source.sha', self::SHA)->where('project.source.excluded', 5)->where('project.source.revision_id', $revision));
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 1);
+        for ($i = 0; $i < 8; $i++) {
+            $job = Queue::pushed(IndexProjectRevisionStageJob::class)->values()[$i];
+            $this->assertStringNotContainsString('user-token-marker', serialize($job));
+            $job->handle(app(RunProjectIndexingStage::class));
+        }
+        $this->assertDatabaseHas('laravel_routes', ['project_revision_id' => $revision, 'name' => 'orders.index']);
+        $this->assertDatabaseHas('laravel_models', ['project_revision_id' => $revision, 'table_name' => 'orders']);
+        Http::fake([
+            '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']]),
+            '*/api/generate' => Http::response(['model' => 'qwen2.5-coder:1.5b', 'done' => true, 'done_reason' => 'stop', 'response' => 'GET /orders.']),
+        ]);
+        $publicId = $this->postJson(route('projects.ask.store', $this->project), [
+            'revision_id' => $revision, 'question' => 'Which route lists orders?', 'model' => 'qwen2.5-coder:1.5b', 'idempotency_key' => (string) Str::uuid(),
+        ])->assertAccepted()->json('id');
+        $question = RepositoryQuestion::where('public_id', $publicId)->sole();
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        $this->assertContains('routes/web.php', array_column($question->refresh()->source_chunks, 'path'));
+    }
+
+    public function test_reconnect_reuses_content_and_preserves_both_commits(): void
+    {
+        $id = $this->prepareImport();
+        $this->download($this->archive(['a.txt' => 'a', 'b.txt' => 'b']));
+        $this->postJson($this->base.'/import', $id)->assertNoContent();
+        $run = $this->project->indexRuns()->sole();
+        for ($i = 0; $i < 8; $i++) {
+            $job = Queue::pushed(IndexProjectRevisionStageJob::class)->values()[$i];
+            $job->handle(app(RunProjectIndexingStage::class));
+            if ($i === 0) {
+                $job->handle(app(RunProjectIndexingStage::class));
+                Queue::assertPushed(IndexProjectRevisionStageJob::class, 2);
+            }
+        }
+        $this->deleteJson($this->base.'/source/'.$run->id)->assertNoContent();
+        $this->assertFalse($this->project->connectedSources()->exists());
+        $this->project->profile()->firstOrFail()->update(['metadata' => ['project_revision_id' => $run->project_revision_id + 1]]);
+        $sha = str_repeat('b', 40);
+        $response = $this->post($this->base.'/authorize')->assertRedirect();
+        parse_str(parse_url($response->headers->get('Location'), PHP_URL_QUERY), $params);
+        $this->api->push(['access_token' => 'user-token-marker', 'expires_in' => 3600])->push(['id' => 75, 'login' => 'alice'])->push(self::INSTALLATIONS);
+        $this->get(route('github.callback', ['state' => $params['state'], 'code' => 'new']))->assertRedirectToRoute('projects.show', $this->project);
+        $next = $this->confirmImport($sha);
+        $this->download($this->archive(['b.txt' => 'b', '.env' => 'ignore', 'a.txt' => 'a'], $sha), $sha);
+        $this->postJson($this->base.'/import', $next)->assertNoContent();
+        $revision = $this->project->revisions()->sole();
+        $this->assertSame(self::SHA, $revision->commit_hash);
+        $this->assertCount(2, $revision->metadata['github_imports']);
+        $this->assertSame($sha, $this->project->githubSource()->metadata['sha']);
+        $this->assertDatabaseCount('index_runs', 1);
+        $this->assertSame($revision->id, $this->project->profile()->firstOrFail()->metadata['project_revision_id']);
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 8);
+    }
+
+    public function test_only_current_owner_and_live_selection_can_publish(): void
+    {
+        $id = $this->prepareImport();
+        $owner = $this->project->owner;
+        $other = $owner->projects()->create(['name' => 'Another', 'slug' => 'another']);
+        $this->postJson("/projects/{$other->id}/github/import", $id)->assertStatus(410);
+        $this->actingAs(User::factory()->create())->postJson($this->base.'/import', $id)->assertForbidden();
+        $this->actingAs($owner)->postJson($this->base.'/import', $id + ['sha' => self::SHA])->assertUnprocessable();
+        $this->postJson($this->base.'/import', ['selection_id' => str_repeat('a', 32)])->assertStatus(410);
+        $lock = Cache::lock('github:import:'.$this->project->id, 90);
+        $lock->get();
+        $this->postJson($this->base.'/import', $id)->assertConflict();
+        $lock->release();
+        $this->deleteJson($this->base.'/selection')->assertNoContent();
+        $this->travel(61)->seconds();
+        $this->postJson($this->base.'/import', $id)->assertStatus(410);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_untrusted_redirects_and_removed_permissions_do_not_publish(): void
+    {
+        $id = $this->prepareImport();
+        foreach (['https://codeload.github.com.example.org', 'http://codeload.github.com', 'https://user@codeload.github.com', 'https://codeload.github.com:8443'] as $host) {
+            $this->access()->push('', 302, ['Location' => $host.'/alice/payment/zip/'.self::SHA.'?token=url-marker']);
+            $this->postJson($this->base.'/import', $id)->assertStatus(502)->assertDontSee('url-marker');
+        }
+        $this->api->push(self::INSTALLATIONS)->push(['total_count' => 0, 'repositories' => []]);
+        $this->postJson($this->base.'/import', $id)->assertNotFound();
+        $this->assertDatabaseCount('project_sources', 0);
+        Queue::assertNothingPushed();
+    }
+
+    public static function invalidArchives(): iterable
+    {
+        yield 'traversal' => [['../x' => 'x'], [], 422];
+        yield 'absolute' => [['/x' => 'x'], [], 422];
+        yield 'backslash' => [['a\\b' => 'x'], [], 422];
+        yield 'case collision' => [['a' => 'x', 'A' => 'y'], [], 422];
+        yield 'conflict' => [['a' => 'x', 'a/b' => 'y'], [], 422];
+        yield 'no files' => [['.env' => 'x'], [], 422];
+        yield 'compressed' => [['a' => 'ok'], ['archive_bytes' => 3], 413];
+        yield 'expanded' => [['.env' => 'hidden', 'b' => 'x'], ['expanded_bytes' => 3], 413];
+        yield 'entries' => [['.env' => 'x', 'b' => 'x'], ['entries' => 2], 413];
+        yield 'path' => [['long' => 'x'], ['path_bytes' => 2], 413];
+        yield 'disk' => [['a' => str_repeat('x', 5000)], ['temporary_bytes' => 1000], 413];
+        yield 'file' => [['a' => str_repeat('a', 524289)], [], 413];
+        yield 'corrupt' => [null, [], 422];
+    }
+
+    #[DataProvider('invalidArchives')]
+    public function test_rejected_archives_leave_no_partial_publication(?array $files, array $limits, int $status): void
+    {
+        $id = $this->prepareImport();
+        foreach ($limits as $key => $value) {
+            config(["codeatlas.github_import.$key" => $value]);
+        }
+        $this->download($files === null ? 'invalid' : $this->archive($files));
+        $this->postJson($this->base.'/import', $id)->assertStatus($status)->assertDontSee('user-token-marker');
+        $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
+        $this->assertDatabaseCount('project_sources', 0);
+        $this->assertDatabaseCount('project_revisions', 0);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_import_retry_after_api_error_and_invalidation_on_revocation(): void
+    {
+        $id = $this->prepareImport();
+        foreach ([403, 429, 500, 401] as $status) {
+            $this->access()->push('url-marker', $status);
+            $this->postJson($this->base.'/import', $id)->assertStatus(match ($status) {
+                401 => 410,500 => 502,default => $status
+            })->assertDontSee('url-marker');
+        }
+        $this->assertFalse(Cache::has($this->key));
+        $this->assertDatabaseCount('project_sources', 0);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_revocation_after_download_or_expired_grant_prevents_publication(): void
+    {
+        $id = $this->prepareImport();
+        $this->access()->push('', 302, ['Location' => 'https://codeload.github.com/alice/payment/zip/'.self::SHA])
+            ->push($this->archive(['file' => 'code']))->push(['total_count' => 0, 'installations' => []]);
+        $this->postJson($this->base.'/import', $id)->assertNotFound();
+        $this->travel(601)->seconds();
+        $this->postJson($this->base.'/import', $id)->assertStatus(410);
+        $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
+        $this->assertDatabaseCount('project_sources', 0);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_unavailable_storage_rolls_back_and_retry_publishes_once(): void
+    {
+        $id = $this->prepareImport();
+        $root = config('filesystems.disks.repository_snapshots.root');
+        config(['filesystems.disks.repository_snapshots.root' => '']);
+        $this->download($this->archive(['a' => 'code']));
+        $this->postJson($this->base.'/import', $id)->assertStatus(502);
+        $this->assertDatabaseCount('project_sources', 0);
+        Queue::assertNothingPushed();
+        config(['filesystems.disks.repository_snapshots.root' => $root]);
+        $this->download($this->archive(['a' => 'code']));
+        $this->postJson($this->base.'/import', $id)->assertNoContent();
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 1);
+        $job = Queue::pushed(IndexProjectRevisionStageJob::class)->sole();
+        Storage::disk('repository_snapshots')->deleteDirectory('projects');
+        try {
+            $job->handle(app(RunProjectIndexingStage::class));
+            $this->fail('Missing snapshot must fail indexing');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Indexing stage failed.', $e->getMessage());
+        }
+        $this->assertDatabaseHas('index_runs', ['id' => $job->indexRunId, 'status' => 'failed']);
+    }
+
+    public function test_explicit_deadline_and_network_failure_preserve_selection(): void
+    {
+        $id = $this->prepareImport();
+        config(['codeatlas.github_import.seconds' => 0]);
+        $this->postJson($this->base.'/import', $id)->assertStatus(504);
+        config(['codeatlas.github_import.seconds' => 45]);
+        $this->access()->pushFailedConnection();
+        $this->postJson($this->base.'/import', $id)->assertStatus(502)->assertDontSee('url-marker');
+        $this->assertTrue(Cache::has($this->key));
+        $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
+        Queue::assertNothingPushed();
     }
 }

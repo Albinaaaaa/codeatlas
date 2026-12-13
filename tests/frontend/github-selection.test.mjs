@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    importErrorKey,
     defaultBranch,
     searchRepositories,
 } from '../../resources/js/lib/github-selection.ts';
@@ -24,4 +25,12 @@ test('only preselect an existing default, including custom and slash names', () 
     assert.equal(defaultBranch([], 'main'), '');
     assert.equal(defaultBranch(['main'], 'deleted'), '');
     assert.equal(defaultBranch(['main'], null), '');
+});
+
+test('import errors distinguish archive failures and preserve shared authorization handling', () => {
+    assert.equal(importErrorKey('413'), 'import_limit');
+    assert.equal(importErrorKey('422'), 'invalid_archive');
+    assert.equal(importErrorKey('504'), 'timeout');
+    assert.equal(importErrorKey('409'), 'busy');
+    assert.equal(importErrorKey('410'), null);
 });

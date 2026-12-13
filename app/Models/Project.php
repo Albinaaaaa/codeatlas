@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\ProjectSourceType;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -50,7 +51,18 @@ class Project extends Model
     public function connectedSources(): HasMany
     {
         return $this->sources()->where(fn ($query) => $query
-            ->whereHas('local')->orWhereHas('activeUpload'));
+            ->whereHas('local')->orWhereHas('activeUpload')
+            ->orWhere(fn ($source) => $source->where('type', ProjectSourceType::GitHubRepository->value)->where('metadata->active', true)));
+    }
+
+    public function githubSource(): ?ProjectSource
+    {
+        return $this->sources()->where('type', ProjectSourceType::GitHubRepository->value)->where('metadata->active', true)->first();
+    }
+
+    public function pinnedRevisionId(): ?int
+    {
+        return $this->githubSource()?->getAttribute('metadata')['revision_id'] ?? null;
     }
 
     /** @return HasMany<ProjectRevision, $this> */

@@ -1,6 +1,8 @@
 import { Head, Link } from '@inertiajs/react';
 import FolderImportPanel from '@/components/projects/folder-import-panel';
 import type { GitHubOptions } from '@/components/projects/github-picker';
+import GitHubSourcePanel from '@/components/projects/github-source-panel';
+import type { GitHubSource } from '@/components/projects/github-source-panel';
 import LocalSourcePanel from '@/components/projects/local-source-panel';
 import ModelsPanel from '@/components/projects/models-panel';
 import SourcePicker from '@/components/projects/source-picker';
@@ -21,7 +23,8 @@ import type {
 
 type Props = {
     project: ProjectSummary & {
-        source: LocalProjectSourceSummary | UploadedSource | null;
+        source:
+            LocalProjectSourceSummary | UploadedSource | GitHubSource | null;
     };
     uploadOptions: Options;
     github: GitHubOptions;
@@ -410,13 +413,19 @@ export default function ProjectsShow({
                 {project.source &&
                     localSourceEnabled &&
                     sourceEndpoints &&
-                    project.source?.type !== 'uploaded_directory' && (
+                    project.source.type === 'local_directory' && (
                         <LocalSourcePanel
                             configured={localSourceConfigured}
                             endpoints={sourceEndpoints}
                             source={project.source}
                         />
                     )}
+                {project.source?.type === 'github_repository' && (
+                    <GitHubSourcePanel
+                        source={project.source}
+                        base={github.base}
+                    />
+                )}
                 {project.source?.type === 'uploaded_directory' && (
                     <FolderImportPanel
                         key={project.id}

@@ -4,6 +4,15 @@ return [
     'local_source_enabled' => env('CODEATLAS_LOCAL_SOURCE_ENABLED', false),
     'local_source_root' => env('CODEATLAS_LOCAL_SOURCE_ROOT'),
 
+    'github_import' => [
+        'archive_bytes' => (int) env('GITHUB_IMPORT_ARCHIVE_BYTES', 33554432),
+        'expanded_bytes' => (int) env('GITHUB_IMPORT_EXPANDED_BYTES', 134217728),
+        'temporary_bytes' => (int) env('GITHUB_IMPORT_TEMPORARY_BYTES', 67108864),
+        'entries' => (int) env('GITHUB_IMPORT_ENTRIES', 10000),
+        'path_bytes' => (int) env('GITHUB_IMPORT_PATH_BYTES', 240),
+        'seconds' => (int) env('GITHUB_IMPORT_SECONDS', 45),
+    ],
+
     'ask' => [
         'default_retrieval_method' => 'keyword',
     ],
