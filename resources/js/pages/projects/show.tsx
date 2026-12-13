@@ -3,6 +3,7 @@ import FolderImportPanel from '@/components/projects/folder-import-panel';
 import LocalSourcePanel from '@/components/projects/local-source-panel';
 import ModelsPanel from '@/components/projects/models-panel';
 import SourcePicker from '@/components/projects/source-picker';
+import type { GitHubOptions } from '@/components/projects/source-picker';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -23,6 +24,7 @@ type Props = {
         source: LocalProjectSourceSummary | UploadedSource | null;
     };
     uploadOptions: Options;
+    github: GitHubOptions;
     sourceEndpoints: ProjectSourceEndpoints | null;
     localSourceEnabled: boolean;
     localSourceConfigured: boolean;
@@ -111,6 +113,7 @@ function formatDate(date: string, locale: Locale): string {
 export default function ProjectsShow({
     project,
     uploadOptions,
+    github,
     sourceEndpoints,
     localSourceEnabled,
     localSourceConfigured,
@@ -428,6 +431,7 @@ export default function ProjectsShow({
                 )}
                 {!project.source && (
                     <SourcePicker
+                        github={github}
                         projectId={project.id}
                         options={uploadOptions}
                         endpoints={sourceEndpoints}

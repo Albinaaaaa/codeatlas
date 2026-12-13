@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Actions\Projects\CreateProject;
+use App\Actions\Projects\GitHubAuthorization;
 use App\Http\Requests\StoreProjectRequest;
 use App\Models\IndexRun;
 use App\Models\Project;
@@ -38,6 +39,7 @@ class ProjectController extends Controller
 
         return Inertia::render('projects/index', [
             'projects' => $projects,
+            'githubInvalid' => $request->session()->get('github_invalid', false),
         ]);
     }
 
@@ -63,6 +65,7 @@ class ProjectController extends Controller
     public function show(
         Project $project,
         LocalDirectorySource $localDirectory,
+        GitHubAuthorization $github,
     ): Response {
         Gate::authorize('view', $project);
 
@@ -92,6 +95,7 @@ class ProjectController extends Controller
         $revision = $latestRun->revision ?? ($source === null ? $project->revisions()->latest('id')->first() : null);
 
         return Inertia::render('projects/show', [
+            'github' => fn () => $github->picker($project),
             'project' => [
                 ...$this->projectData($project),
                 'source' => $uploaded ?? ($source?->local === null

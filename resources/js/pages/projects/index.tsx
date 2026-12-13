@@ -15,6 +15,7 @@ import { create, index, show } from '@/routes/projects';
 import type { Locale, LocalizationData, ProjectSummary } from '@/types';
 
 type Props = {
+    githubInvalid: boolean;
     projects: ProjectSummary[];
 };
 
@@ -24,7 +25,7 @@ function formatDate(date: string, locale: Locale): string {
     }).format(new Date(date));
 }
 
-export default function ProjectsIndex({ projects }: Props) {
+export default function ProjectsIndex({ projects, githubInvalid }: Props) {
     const { locale, t } = useTranslations();
 
     return (
@@ -32,6 +33,9 @@ export default function ProjectsIndex({ projects }: Props) {
             <Head title={t('projects.index.title')} />
 
             <div className="flex h-full flex-1 flex-col gap-6 overflow-x-auto p-4 md:p-6">
+                {githubInvalid && (
+                    <p role="alert">{t('projects.sources.github.invalid')}</p>
+                )}
                 <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
                     <div>
                         <h1 className="text-2xl font-semibold tracking-tight">

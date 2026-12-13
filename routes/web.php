@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\AskCodeAtlas\AskPageController;
 use App\Http\Controllers\AskCodeAtlas\RepositoryQuestionController;
+use App\Http\Controllers\GitHubAuthorizationController;
 use App\Http\Controllers\LocalDirectoryBrowserController;
 use App\Http\Controllers\LocaleController;
 use App\Http\Controllers\LocalProjectSourceController;
@@ -23,6 +24,10 @@ Route::patch('locale', [LocaleController::class, 'update'])
 
 Route::middleware(['auth', 'verified'])->group(function () {
     Route::inertia('dashboard', 'dashboard')->name('dashboard');
+
+    Route::post('projects/{project}/github/authorize', [GitHubAuthorizationController::class, 'start'])
+        ->middleware(['can:update,project', 'throttle:10,1'])->name('projects.github.start');
+    Route::get('github/callback', [GitHubAuthorizationController::class, 'callback'])->name('github.callback');
 
     Route::prefix('projects/{project}/uploads')->middleware('can:update,project')
         ->controller(RepositoryUploadController::class)->group(function () {
