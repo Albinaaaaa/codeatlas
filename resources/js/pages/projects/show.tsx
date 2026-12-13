@@ -1,24 +1,28 @@
 import { Head, Link } from '@inertiajs/react';
-import { FolderOpen } from 'lucide-react';
+import FolderImportPanel from '@/components/projects/folder-import-panel';
 import LocalSourcePanel from '@/components/projects/local-source-panel';
 import ModelsPanel from '@/components/projects/models-panel';
+import SourcePicker from '@/components/projects/source-picker';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { translate, useTranslations } from '@/hooks/use-translations';
+import type { Options } from '@/lib/folder-import';
 import { index, show } from '@/routes/projects';
 import type { Locale, LocalizationData, ProjectSummary } from '@/types';
 import type { LaravelModelSummary } from '@/types/laravel-model';
 import type { LaravelRouteSummary } from '@/types/laravel-route';
 import type {
     LocalProjectSourceSummary,
+    UploadedSource,
     ProjectSourceEndpoints,
 } from '@/types/local-project-source';
 
 type Props = {
     project: ProjectSummary & {
-        source: LocalProjectSourceSummary | null;
+        source: LocalProjectSourceSummary | UploadedSource | null;
     };
+    uploadOptions: Options;
     sourceEndpoints: ProjectSourceEndpoints | null;
     localSourceEnabled: boolean;
     localSourceConfigured: boolean;
@@ -106,6 +110,7 @@ function formatDate(date: string, locale: Locale): string {
 
 export default function ProjectsShow({
     project,
+    uploadOptions,
     sourceEndpoints,
     localSourceEnabled,
     localSourceConfigured,
@@ -399,30 +404,35 @@ export default function ProjectsShow({
                     </Card>
                 </div>
 
-                {localSourceEnabled && sourceEndpoints ? (
-                    <LocalSourcePanel
-                        configured={localSourceConfigured}
-                        endpoints={sourceEndpoints}
-                        source={project.source}
+                {project.source &&
+                    localSourceEnabled &&
+                    sourceEndpoints &&
+                    project.source?.type !== 'uploaded_directory' && (
+                        <LocalSourcePanel
+                            configured={localSourceConfigured}
+                            endpoints={sourceEndpoints}
+                            source={project.source}
+                        />
+                    )}
+                {project.source?.type === 'uploaded_directory' && (
+                    <FolderImportPanel
+                        key={project.id}
+                        projectId={project.id}
+                        options={uploadOptions}
+                        source={
+                            project.source?.type === 'uploaded_directory'
+                                ? project.source
+                                : null
+                        }
                     />
-                ) : (
-                    <Card className="min-h-64 items-center justify-center text-center">
-                        <CardContent className="flex max-w-xl flex-col items-center gap-4">
-                            <div className="rounded-full bg-muted p-3">
-                                <FolderOpen className="size-6 text-muted-foreground" />
-                            </div>
-                            <div className="space-y-1">
-                                <h2 className="font-medium">
-                                    {t('projects.show.empty_title')}
-                                </h2>
-                                <p className="text-sm text-muted-foreground">
-                                    {t(
-                                        'projects.show.no_sources_enabled_description',
-                                    )}
-                                </p>
-                            </div>
-                        </CardContent>
-                    </Card>
+                )}
+                {!project.source && (
+                    <SourcePicker
+                        projectId={project.id}
+                        options={uploadOptions}
+                        endpoints={sourceEndpoints}
+                        configured={localSourceConfigured}
+                    />
                 )}
 
                 <ModelsPanel models={models} />

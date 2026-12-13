@@ -30,3 +30,12 @@ export type ProjectSourceEndpoints = {
     local: string;
     scan: string;
 };
+
+export type UploadedSource = {
+    type: 'uploaded_directory';
+    id: number;
+    folder: string;
+    revision_id: number;
+    run_id: number;
+    scan: RepositoryScanSummary;
+};

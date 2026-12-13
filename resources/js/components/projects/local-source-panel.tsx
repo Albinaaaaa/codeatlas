@@ -1,6 +1,7 @@
 import { Form, usePoll } from '@inertiajs/react';
 import {
     ChevronUp,
+    ChevronRight,
     Folder,
     FolderInput,
     FolderOpen,
@@ -9,6 +10,7 @@ import {
     ScanSearch,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import InputError from '@/components/input-error';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -354,14 +356,16 @@ function RepositoryScanPanel({
     );
 }
 
-function LocalDirectoryForm({
+export function LocalDirectoryForm({
     endpoints,
     replacing = false,
     onSuccess,
+    embedded = false,
 }: {
     endpoints: ProjectSourceEndpoints;
     replacing?: boolean;
     onSuccess: () => void;
+    embedded?: boolean;
 }) {
     const { t } = useTranslations();
     const [requestedPath, setRequestedPath] = useState<string>();
@@ -426,17 +430,19 @@ function LocalDirectoryForm({
     }, [endpoints.directories, requestedPath]);
 
     return (
-        <DialogContent className="sm:max-w-2xl">
-            <DialogHeader>
-                <DialogTitle>
-                    {replacing
-                        ? t('projects.sources.replace_title')
-                        : t('projects.sources.connect_title')}
-                </DialogTitle>
-                <DialogDescription>
-                    {t('projects.sources.connect_description')}
-                </DialogDescription>
-            </DialogHeader>
+        <DirectoryFormContainer embedded={embedded}>
+            {!embedded && (
+                <DialogHeader>
+                    <DialogTitle>
+                        {replacing
+                            ? t('projects.sources.replace_title')
+                            : t('projects.sources.connect_title')}
+                    </DialogTitle>
+                    <DialogDescription>
+                        {t('projects.sources.connect_description')}
+                    </DialogDescription>
+                </DialogHeader>
+            )}
 
             <Form
                 action={endpoints.local}
@@ -532,7 +538,7 @@ function LocalDirectoryForm({
                                                 <button
                                                     key={directory.path}
                                                     type="button"
-                                                    className="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                                                    className="flex w-full cursor-pointer items-center gap-3 bg-muted/20 px-4 py-3 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
                                                     onClick={() =>
                                                         browseDirectory(
                                                             directory.path,
@@ -543,6 +549,10 @@ function LocalDirectoryForm({
                                                     <span className="truncate">
                                                         {directory.name}
                                                     </span>
+                                                    <ChevronRight
+                                                        aria-hidden="true"
+                                                        className="ml-auto size-4 shrink-0 text-muted-foreground"
+                                                    />
                                                 </button>
                                             ),
                                         )}
@@ -570,6 +580,7 @@ function LocalDirectoryForm({
                             </DialogClose>
                             <Button
                                 type="submit"
+                                className="cursor-pointer"
                                 disabled={
                                     processing ||
                                     loading ||
@@ -577,6 +588,7 @@ function LocalDirectoryForm({
                                     listing.current_path === ''
                                 }
                             >
+                                <FolderInput aria-hidden="true" />
                                 {replacing
                                     ? t('projects.sources.save_replacement')
                                     : t('projects.sources.save')}
@@ -585,7 +597,21 @@ function LocalDirectoryForm({
                     </>
                 )}
             </Form>
-        </DialogContent>
+        </DirectoryFormContainer>
+    );
+}
+
+function DirectoryFormContainer({
+    embedded,
+    children,
+}: {
+    embedded: boolean;
+    children: ReactNode;
+}) {
+    return embedded ? (
+        <div className="space-y-4">{children}</div>
+    ) : (
+        <DialogContent className="sm:max-w-2xl">{children}</DialogContent>
     );
 }
 

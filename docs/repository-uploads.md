@@ -1,5 +1,27 @@
 # Repository directory upload API
 
+The project page offers folder import even when the server local workspace is disabled.
+For a project without an active source, Connect source opens one dialog with
+Upload from this computer and Connect a server folder choices. The server choice
+appears when the local workspace feature is enabled. Existing source panels
+provide updates and explicit disconnection before switching source types.
+The picker removes one outer folder prefix, filters policy exclusions before reading,
+checks text content, and hashes one file at a time. The preview lists omitted binary
+or non-UTF-8 files and requires confirmation before any upload request.
+
+Recovery metadata in sessionStorage is scoped to the signed-in user and project.
+It contains the request key, session ID and a manifest signature. Files must be
+reselected and verified after refresh. File contents are never stored there.
+Continue reconciles acknowledged slots and retries the same publication after a 503.
+Pause waits for the current request. Cancel checks publication first and requires
+server confirmation. Forget recovery clears this tab's metadata; unpublished
+server staging remains subject to expiry.
+
+Uploaded-source status polls the project prop every two seconds while indexing.
+Analysis reloads on terminal status and uses the active revision, including when
+previously imported contents are reimported. Page reopening never replays imports.
+Run client regression tests with `npm run test:uploads` on Node 22 or later.
+
 These same-origin web endpoints require an authenticated, verified project owner. Send the session cookie, CSRF token on mutations and `Accept: application/json`. The base URL is `/projects/{project}/uploads`. Collection and item responses use the same progress object.
 
 | Operation | Request | Success |

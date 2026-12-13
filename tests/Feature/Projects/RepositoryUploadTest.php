@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Inertia\Testing\AssertableInertia;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
 
@@ -217,6 +218,21 @@ class RepositoryUploadTest extends TestCase
         $this->deleteJson("/projects/$project->id/sources/uploaded")->assertNoContent();
         $this->putJson($local, ['path' => 'laravel-orders'])->assertRedirect();
         $this->assertDatabaseCount('project_sources', 2);
+    }
+
+    public function test_project_page_selects_the_active_uploaded_revision_after_reimport(): void
+    {
+        $project = $this->owner->projects()->sole();
+        $first = $this->postJson($this->ready(['a.php' => 'first']).'/publish')->assertOk()->json();
+        $second = $this->postJson($this->ready(['b.php' => 'second']).'/publish')->assertOk()->json();
+        $this->assertNotSame($first['project_revision_id'], $second['project_revision_id']);
+        $this->body['folder'] = 'Selected folder';
+        $last = $this->postJson($this->ready(['a.php' => 'first']).'/publish')->assertOk()->json();
+        $this->get(route('projects.show', $project))->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('localSourceEnabled', false)->where('uploadOptions.localConflict', false)
+            ->where('project.source.type', 'uploaded_directory')->where('project.source.folder', 'Selected folder')
+            ->where('project.source.run_id', $last['index_run_id'])->where('project.source.scan.status', 'running')
+            ->where('overview.revision.id', $first['project_revision_id']));
     }
 
     public function test_verified_batches_retries_and_readiness(): void

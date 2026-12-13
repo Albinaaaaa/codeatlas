@@ -51,7 +51,7 @@ class RepositoryUploadController extends Controller
     {
         return $this->locked($project, $upload, function ($session) use ($request, $staging): JsonResponse {
             abort_if(array_diff(array_keys($request->allFiles()), ['files']) !== [], 422, 'Unexpected multipart files.');
-            $data = $request->validate(['files' => ['required', 'array', 'max:8'], 'files.*' => ['required', 'file']]);
+            $data = $request->validate(['files' => ['required', 'array', 'max:'.UploadManifest::BATCH_FILES], 'files.*' => ['required', 'file']]);
             $staging->receive($session, $data['files']);
 
             return $this->progress($session);

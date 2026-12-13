@@ -20,7 +20,7 @@ final class RepositoryUploadStaging
             $entry = $manifest[$slot] ?? null;
             $path = $file->getPathname();
             $size = filesize($path);
-            if ($entry === null || $size !== $entry['size'] || ($bytes += $size) > 786432
+            if ($entry === null || $size !== $entry['size'] || ($bytes += $size) > UploadManifest::BATCH_BYTES
                 || is_link($path) || hash_file('sha256', $path) !== $entry['sha256']) {
                 throw ValidationException::withMessages(['files' => 'Unknown slot, conflicting bytes or batch limit exceeded.']);
             }

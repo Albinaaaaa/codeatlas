@@ -6,8 +6,12 @@ use App\Actions\Projects\CreateProject;
 use App\Http\Requests\StoreProjectRequest;
 use App\Models\IndexRun;
 use App\Models\Project;
+use App\Models\ProjectRevision;
+use App\Models\RepositoryUpload;
 use App\Models\User;
 use App\ProjectSources\LocalDirectorySource;
+use App\ProjectSources\UploadManifest;
+use App\RepositoryScanning\RepositoryFilePolicy;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -78,10 +82,19 @@ class ProjectController extends Controller
                 ->latest('id')
                 ->first();
 
+        $upload = RepositoryUpload::query()->where('project_id', $project->id)->where('active', true)->first();
+        $uploaded = null;
+        if ($upload !== null) {
+            $latestRun = $project->indexRuns()->with(['revision', 'steps'])->findOrFail($upload->index_run_id);
+            $uploaded = ['type' => 'uploaded_directory', 'id' => $upload->project_source_id, 'folder' => $upload->folder,
+                'revision_id' => $upload->project_revision_id, 'run_id' => $latestRun->id, 'scan' => $this->scanData($latestRun)];
+        }
+        $revision = $latestRun->revision ?? ($source === null ? $project->revisions()->latest('id')->first() : null);
+
         return Inertia::render('projects/show', [
             'project' => [
                 ...$this->projectData($project),
-                'source' => $source?->local === null
+                'source' => $uploaded ?? ($source?->local === null
                     ? null
                     : [
                         'id' => $source->id,
@@ -93,7 +106,14 @@ class ProjectController extends Controller
                         'scan' => $latestRun === null
                             ? null
                             : $this->scanData($latestRun),
-                    ],
+                    ]),
+            ],
+            'uploadOptions' => fn () => [
+                'base' => url("/projects/{$project->id}/uploads"),
+                'disconnect' => url("/projects/{$project->id}/sources/uploaded"),
+                'localConflict' => $upload === null && (bool) $project->getAttribute('connected_sources_exists'),
+                'limits' => UploadManifest::limits($project),
+                'exclusions' => RepositoryFilePolicy::exclusions(),
             ],
             'sourceEndpoints' => $localSourceEnabled
                 ? [
@@ -104,18 +124,17 @@ class ProjectController extends Controller
                 : null,
             'localSourceEnabled' => $localSourceEnabled,
             'localSourceConfigured' => $localDirectory->isConfigured(),
-            'routes' => $this->routesFor($project),
-            'models' => $this->modelsFor($project),
+            'routes' => fn () => $this->routesFor($project, $revision?->id),
+            'models' => fn () => $this->modelsFor($project, $revision?->id),
             'asyncStructure' => [],
-            'database' => $this->databaseFor($project),
-            'overview' => $this->overviewFor($project),
+            'database' => fn () => $this->databaseFor($project, $revision?->id),
+            'overview' => fn () => $this->overviewFor($project, $revision),
         ]);
     }
 
     /** @return array<string, mixed> */
-    private function overviewFor(Project $project): array
+    private function overviewFor(Project $project, ?ProjectRevision $revision): array
     {
-        $revision = $project->revisions()->latest('id')->first();
         if ($revision === null) {
             return [
                 'revision' => null, 'last_analysis' => null, 'profile' => null,
@@ -156,7 +175,7 @@ class ProjectController extends Controller
         $metadata = $revision->getAttribute('metadata');
 
         return [
-            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => is_array($metadata) ? ($metadata['source_directory'] ?? null) : null, 'branch' => $revision->branch, 'commit_hash' => $revision->commit_hash, 'message' => $revision->message],
+            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => is_array($metadata) ? ($metadata['source_directory'] ?? $metadata['upload']['folder'] ?? null) : null, 'branch' => $revision->branch, 'commit_hash' => $revision->commit_hash, 'message' => $revision->message],
             'last_analysis' => $run === null ? null : ['status' => $run->status, 'started_at' => $startedAt instanceof Carbon ? $startedAt->toISOString() : null, 'completed_at' => $completedAt instanceof Carbon ? $completedAt->toISOString() : null, 'failure_reason' => $run->failure_reason],
             'profile' => $project->profile()->where('metadata->project_revision_id', $revisionId)->first()?->only(['summary', 'architecture', 'primary_language', 'framework', 'framework_version']),
             'technologies' => $project->technologies()->where('metadata->project_revision_id', $revisionId)->orderBy('category')->orderBy('name')->get(['name', 'category', 'version', 'confidence'])->map(fn ($technology): array => $technology->toArray())->all(),
@@ -233,9 +252,8 @@ class ProjectController extends Controller
      *   configuration: array<string, mixed>, relations: list<array<string, mixed>>
      * }>
      */
-    private function modelsFor(Project $project): array
+    private function modelsFor(Project $project, ?int $revisionId): array
     {
-        $revisionId = $project->revisions()->max('id');
         if ($revisionId === null) {
             return [];
         }
@@ -306,9 +324,8 @@ class ProjectController extends Controller
      *     end_line: int|null
      * }>
      */
-    private function routesFor(Project $project): array
+    private function routesFor(Project $project, ?int $revisionId): array
     {
-        $revisionId = $project->revisions()->max('id');
 
         if ($revisionId === null) {
             return [];
@@ -359,9 +376,8 @@ class ProjectController extends Controller
     }
 
     /** @return array{tables:list<array<string,mixed>>, columns:list<array<string,mixed>>, indexes:list<array<string,mixed>>, foreign_keys:list<array<string,mixed>>} */
-    private function databaseFor(Project $project): array
+    private function databaseFor(Project $project, ?int $revisionId): array
     {
-        $revisionId = $project->revisions()->max('id');
         if ($revisionId === null) {
             return ['tables' => [], 'columns' => [], 'indexes' => [], 'foreign_keys' => []];
         }
