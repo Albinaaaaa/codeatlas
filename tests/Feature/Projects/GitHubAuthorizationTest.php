@@ -49,7 +49,7 @@ class GitHubAuthorizationTest extends TestCase
         $org = ['id' => 2, 'app_id' => 123, 'account' => ['login' => 'atlas', 'type' => 'Organization']];
         Http::fake([
             'https://github.com/login/oauth/access_token' => Http::response(['access_token' => 'user-marker', 'refresh_token' => 'refresh-marker']),
-            'https://api.github.com/user' => Http::response(['login' => 'alice', 'email' => 'private-marker']),
+            'https://api.github.com/user' => Http::response(['id' => 71, 'login' => 'alice', 'email' => 'private-marker']),
             'https://api.github.com/user/installations?per_page=100&page=1' => Http::response(['total_count' => 4, 'installations' => [$personal, $org + ['suspended_at' => 'today']]], 200, ['Link' => '<https://example.org/>; rel="next"']),
             'https://api.github.com/user/installations?per_page=100&page=2' => Http::response(['total_count' => 4, 'installations' => [$org, ['id' => 99, 'app_id' => 456] + $personal]]),
         ]);
@@ -154,7 +154,7 @@ class GitHubAuthorizationTest extends TestCase
     public function test_empty_installations_offer_installation_link(): void
     {
         $project = $this->project();
-        Http::fakeSequence()->push(['access_token' => 'temporary'])->push(['login' => 'alice'])->push(['total_count' => 0, 'installations' => []]);
+        Http::fakeSequence()->push(['access_token' => 'temporary'])->push(['id' => 71, 'login' => 'alice'])->push(['total_count' => 0, 'installations' => []]);
         $this->get(route('github.callback', ['state' => $this->start($project)['state'], 'code' => 'code']))->assertRedirectToRoute('projects.show', $project);
         $this->get(route('projects.show', $project))->assertInertia(fn (Assert $page) => $page
             ->where('github.install', 'https://github.com/apps/atlas-test/installations/new')->where('github.result.installations', []));

@@ -4,11 +4,13 @@ namespace App\Actions\Projects;
 
 use App\GitHub\GitHubApp;
 use App\Models\Project;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Gate;
 use RuntimeException;
+use SensitiveParameter;
 
 final class GitHubAuthorization
 {
@@ -16,7 +18,8 @@ final class GitHubAuthorization
 
     private function key(string $suffix): string
     {
-        $binding = $this->request->user()?->getAuthIdentifier().':'.$this->request->session()->getId();
+        $binding = implode(':', [$this->request->user()?->getAuthIdentifier(), $this->request->session()->getId(),
+            config('services.github.id'), config('services.github.client_id')]);
 
         return 'github:'.hash('sha256', $binding.':'.$suffix);
     }
@@ -29,7 +32,8 @@ final class GitHubAuthorization
 
         $state = bin2hex(random_bytes(32));
         $verifier = bin2hex(random_bytes(32));
-        Cache::forget($this->key("result:{$project->id}"));
+        $this->cancel($project);
+        Cache::put($this->key("pending:{$project->id}"), hash('sha256', $state), 600);
         $stored = Cache::put($this->key($state), Crypt::encryptString(json_encode([
             'project' => $project->id, 'verifier' => $verifier,
         ], JSON_THROW_ON_ERROR)), 600);
@@ -53,7 +57,8 @@ final class GitHubAuthorization
 
         $context = json_decode(Crypt::decryptString($payload), true, flags: JSON_THROW_ON_ERROR);
         $project = Project::find($context['project']);
-        if (! $project || ! Gate::allows('update', $project) || $project->connectedSources()->exists()) {
+        if (! $project || ! Gate::allows('update', $project) || $project->connectedSources()->exists()
+            || Cache::get($this->key("pending:{$project->id}")) !== hash('sha256', $state)) {
             return null;
         }
 
@@ -69,21 +74,155 @@ final class GitHubAuthorization
             }
         }
 
-        Cache::put($this->key("result:{$project->id}"), $result, 600);
+        $stored = Cache::lock($this->key("lock:{$project->id}"), 5)->get(function () use ($project, $state, $result) {
+            $pending = $this->key("pending:{$project->id}");
+            if (Cache::get($pending) !== hash('sha256', $state)) {
+                return false;
+            }
+            Cache::forget($pending);
+            $result['expires_at'] ??= now()->timestamp + 600;
+            if ($result['expires_at'] <= now()->timestamp) {
+                return false;
+            }
+            $result['binding'] = $this->key("context:{$project->id}");
+
+            return $this->store($result);
+        });
+        if (! $stored) {
+            return null;
+        }
         $this->request->session()->flash('github_project', $project->id);
 
         return $project;
     }
 
+    /** @param array<string,mixed> $context */
+    private function store(#[SensitiveParameter] array $context): bool
+    {
+        $context['version'] = bin2hex(random_bytes(16));
+        $payload = Crypt::encryptString(json_encode($context, JSON_THROW_ON_ERROR));
+
+        return Cache::put($context['binding'], $payload, now()->setTimestamp($context['expires_at']));
+    }
+
+    /** @return array<string,mixed>|null */
+    private function context(Project $project): ?array
+    {
+        $key = $this->key("context:{$project->id}");
+        $payload = Cache::get($key);
+        if (! is_string($payload)) {
+            return null;
+        }
+        try {
+            $context = json_decode(Crypt::decryptString($payload), true, flags: JSON_THROW_ON_ERROR);
+        } catch (DecryptException|\JsonException) {
+            return null;
+        }
+
+        return ($context['binding'] ?? null) === $key && $context['expires_at'] > now()->timestamp ? $context : null;
+    }
+
+    public function cancel(Project $project): void
+    {
+        Cache::lock($this->key("lock:{$project->id}"), 5)->block(2, function () use ($project) {
+            Cache::forget($this->key("pending:{$project->id}"));
+            Cache::forget($this->key("context:{$project->id}"));
+        });
+    }
+
+    private function ensureNoSource(Project $project): void
+    {
+        if ($project->connectedSources()->exists()) {
+            throw new RuntimeException('Source conflict.', 409);
+        }
+    }
+
+    /** @return array<string,mixed> */
+    public function select(Project $project, int $installationId, ?int $repositoryId, ?string $branch): array
+    {
+        $this->ensureNoSource($project);
+        $context = $this->context($project);
+        if (! $this->app->available() || ! isset($context['token'])) {
+            throw new RuntimeException('Authorization expired.', 410);
+        }
+        if (! in_array($installationId, array_column($context['installations'], 'id'), true)) {
+            throw new RuntimeException('Unknown installation.', 404);
+        }
+        if ($branch !== null && (($context['choice']['installation_id'] ?? null) !== $installationId
+            || $context['choice']['repository_id'] !== $repositoryId
+            || ! in_array($branch, $context['choice']['branches'], true))) {
+            throw new RuntimeException('Unknown branch.', 404);
+        }
+
+        $token = $context['token'];
+        try {
+            $installation = array_find($this->app->installations($token), fn ($item) => $item['id'] === $installationId);
+            if ($installation === null) {
+                throw new RuntimeException('Installation unavailable.', 404);
+            }
+            $repositories = $this->app->repositories($token, $installation, $repositoryId);
+            if ($repositoryId === null) {
+                $result = ['repositories' => $repositories];
+            } elseif ($repositories === []) {
+                throw new RuntimeException('Repository unavailable.', 404);
+            } elseif ($branch === null) {
+                $repo = $repositories[0];
+                $branches = $this->app->branches($token, $repo['owner'], $repo['name']);
+                unset($context['selection']);
+                $context['choice'] = ['installation_id' => $installationId, 'repository_id' => $repositoryId, 'branches' => $branches];
+                $result = ['repository' => $repo, 'branches' => $branches];
+            } else {
+                $repo = $repositories[0];
+                $sha = $this->app->resolve($token, $repo['owner'], $repo['name'], $branch);
+                unset($context['choice']);
+                $context['selection'] = [
+                    'project_id' => $project->id, 'github_user_id' => $context['user_id'],
+                    'installation_id' => $installationId, 'repository_id' => $repositoryId,
+                    'owner' => $repo['owner'], 'name' => $repo['name'], 'full_name' => $repo['full_name'],
+                    'visibility' => $repo['visibility'], 'branch' => $branch, 'sha' => $sha,
+                    'validated_at' => now()->toIso8601String(),
+                ];
+                $result = ['selection' => $context['selection']];
+            }
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 401) {
+                Cache::lock($this->key("lock:{$project->id}"), 5)->block(2, function () use ($project, $context) {
+                    if (($this->context($project)['version'] ?? null) === $context['version']) {
+                        Cache::forget($context['binding']);
+                    }
+                });
+                throw new RuntimeException('Authorization revoked.', 410);
+            }
+            throw $e;
+        }
+
+        // An API call can outlive the grant, cancellation or a newer OAuth callback.
+        Cache::lock($this->key("lock:{$project->id}"), 5)->block(2, function () use ($project, $context, $repositoryId) {
+            if (($this->context($project)['version'] ?? null) !== $context['version']) {
+                throw new RuntimeException('Authorization expired.', 410);
+            }
+            if (isset($context['selection'])) {
+                $this->ensureNoSource($project);
+            }
+            if ($repositoryId !== null && ! $this->store($context)) {
+                throw new RuntimeException('Cannot save selection.');
+            }
+        });
+
+        return $result;
+    }
+
     /** @return array<string,mixed> */
     public function picker(Project $project): array
     {
-        $available = $this->app->available() && ! $project->getAttribute('connected_sources_exists');
+        $available = ! $project->getAttribute('connected_sources_exists') && $this->app->available();
+        $context = $available ? $this->context($project) : null;
 
         return [
             'start' => $available ? route('projects.github.start', $project) : null,
             'install' => $available ? 'https://github.com/apps/'.config('services.github.slug').'/installations/new' : null,
-            'result' => $available ? Cache::get($this->key("result:{$project->id}")) : null,
+            'base' => url("/projects/{$project->id}/github"),
+            'result' => $context === null ? null : array_intersect_key($context, array_flip(['error', 'login', 'installations', 'selection', 'expires_at'])),
             'open' => $this->request->session()->get('github_project') === $project->id,
         ];
     }

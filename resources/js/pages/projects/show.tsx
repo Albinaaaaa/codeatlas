@@ -1,9 +1,9 @@
 import { Head, Link } from '@inertiajs/react';
 import FolderImportPanel from '@/components/projects/folder-import-panel';
+import type { GitHubOptions } from '@/components/projects/github-picker';
 import LocalSourcePanel from '@/components/projects/local-source-panel';
 import ModelsPanel from '@/components/projects/models-panel';
 import SourcePicker from '@/components/projects/source-picker';
-import type { GitHubOptions } from '@/components/projects/source-picker';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';

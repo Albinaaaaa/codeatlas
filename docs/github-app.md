@@ -1,6 +1,6 @@
-# GitHub App authorization
+# GitHub App authorization and repository selection
 
-This optional GitHub.com integration lets an existing CodeAtlas project owner check which accounts have installed the app. It does not sign anyone into CodeAtlas, attach a source, read repository files or run scans.
+This optional GitHub.com integration lets an existing CodeAtlas project owner verify an installation, select a repository and confirm a branch head. Confirmation does not attach a source, download code, create a revision or run scans.
 
 ## Register a development app
 
@@ -9,7 +9,7 @@ This optional GitHub.com integration lets an existing CodeAtlas project owner ch
 3. In Repository permissions choose **Contents → Read-only** and keep **Metadata → Read-only**. Leave other repository, organization and account permissions unset. Subscribe to no events.
 4. Select **Only on this account** for private testing. To support installations on other accounts or organizations select **Any account** if appropriate. Create the app.
 5. Copy the numeric App ID and Client ID from General. Use the slug from the app's public URL `https://github.com/apps/<slug>`. Generate a client secret and save it in your secret manager.
-6. Under Private keys select **Generate a private key**. Move the downloaded RSA PEM outside the checkout and web root, or into ignored `storage/app/private/github/`. Limit access to the PHP identity (e.g. directory 0700 and file 0600 on Unix, equivalent ACLs on Windows). For containers mount it read-only and use the path inside the container. Remove extra copies. Revoke compromised keys and secrets in GitHub and replace them.
+6. Open **Credentials → Key pairs → New key**. Move the downloaded RSA PEM outside the checkout and web root, or into ignored `storage/app/private/github/`. Limit access to the PHP identity (e.g. directory 0700 and file 0600 on Unix, equivalent ACLs on Windows). For containers mount it read-only and use the path inside the container. Remove extra copies. Revoke compromised keys and secrets in GitHub and replace them.
 
 ## Configure CodeAtlas
 
@@ -31,18 +31,33 @@ Use the same scheme, hostname and port in the browser, GitHub and CodeAtlas. For
 
 - POST `/projects/{project}/github/authorize` requires an authenticated verified owner, CSRF protection and no connected source. A random state binds an encrypted project ID and PKCE verifier to the user and session through a hashed cache key for ten minutes. GitHub receives the S256 challenge.
 - GET `/github/callback` consumes state under a cache lock before exchanging a code. Ownership and source status are checked again. Callback installation IDs are ignored. The server calls `GET /user` and `GET /user/installations` with the user token. Pages are constructed locally (100 entries per page, maximum 100 pages). Redirects are disabled. Only active installations of the configured app on personal and organization accounts are shown.
-- User and refresh tokens are discarded after discovery. Only display data or a safe error code is cached for ten minutes per project, user and session. A rendered page can outlive this cache. Refresh authorization to see changes. No permanent link or automatic revocation is performed. GitHub users can revoke authorization in Settings → Applications → Authorized GitHub Apps.
+- The server encrypts the user access token, numeric GitHub user ID, verified installations and temporary choice with Laravel Crypt. The cache key binds the grant to the CodeAtlas user, session ID, project and configured app. Only explicitly selected display fields enter Inertia. Refresh tokens are discarded. Existing Phase 1 sessions need a fresh authorization.
+- The deadline is fixed at the earlier of ten minutes from the start of token exchange or GitHub's token expiry. No search or confirmation extends it. Cancel selection (`DELETE /projects/{project}/github/selection`) and restarting OAuth remove the grant and invalidate pending authorization. A GitHub 401 invalidates the affected grant. Session logout or rotation makes the previous key unreachable, and the cache TTL removes any remaining encrypted data. Closing the dialog alone keeps the grant until expiry. Local cancellation does not revoke the app on GitHub.
 - App JWTs use RS256, client ID as issuer, a 60-second clock allowance and expiry nine minutes from signing. Keep server clocks synchronized. The backend can mint a fresh read-only installation token for 1–500 explicit repository IDs, rejects expired or nearly expired tokens and does not cache them. GitHub normally expires these after one hour. This helper is not exposed through HTTP or invoked by discovery.
-- In the selection phase, authorize again to obtain a fresh user token, verify membership and repository access via `/user/installations/{installation_id}/repositories` and recheck before requesting a narrowly scoped installation token. The cached list is informational. Never grant access based on a browser ID or stale display data.
+
+## Selecting a branch
+
+All selection requests use the existing authenticated, verified owner session and CSRF protection. The three POST operations below share a limit of 30 requests per minute with cancellation. Each operation checks for a connected source, a live grant and an active installation from `GET /user/installations`. Only the GitHub **user token** is used. Installation access alone cannot authorize a user.
+
+1. POST `/projects/{project}/github/repositories` with a numeric `installation_id`. The server reads `GET /user/installations/{id}/repositories` and returns a small allowlist of fields. Search filters the entire returned list in browser memory by case-insensitive substring of owner/name, including name-only queries. It issues no per-keystroke requests.
+2. POST `/projects/{project}/github/branches` with the installation ID and numeric `repository_id`. The server looks up the stable ID again within that user's installation, then lists `GET /repos/{owner}/{repo}/branches`. The picker preselects the current default only if present. Empty repositories cannot be confirmed. The latest branch list is bound to this repository and installation in the encrypted grant.
+3. POST `/projects/{project}/github/confirm` with both IDs and `branch`. The server requires a previously listed branch, looks up the repository again by ID and resolves the current head via `GET /repos/{owner}/{repo}/branches/{branch}`. Each path segment is encoded separately. A rename within the same account uses the verified new name. A deleted or transferred repository, removed branch, changed access or redirect requires refreshing the list. The server uses the head at confirmation time even if it advanced after listing. Client-supplied SHAs, names or other additional fields are rejected.
+
+The encrypted selection includes project, GitHub user, installation and repository IDs, current owner, name, full name, visibility, branch, full SHA and validation time. The picker shows a shortened SHA. The selection expires with the grant. Concurrent tabs in the same project and session share one choice. Start again if another tab changed it.
+
+Repository and branch discovery each support up to 20 pages of 100 entries. Over-limit lists fail explicitly instead of showing incomplete search results. GitHub pagination URLs and redirects are never followed. Requests use a 3-second connection timeout and a 10-second per-request timeout. Large accounts can encounter rate limits or a web server deadline. Retry later or narrow installation access. Search reflects the last load and subsequent operations recheck access.
+
+**Phase 3** must revalidate the owner, absence of an active source, live user grant, installation, repository membership and intended commit before importing anything. Use a repository-scoped installation token only after these checks. A cached selection is not a permanent grant.
 
 ## Manual verification
 
 1. Start CodeAtlas with its usual database, cache and frontend. Sign in and create a project without a source. With configuration omitted, check that GitHub is disabled and existing source options still work.
 2. Configure the app, reload and choose Connect source → Connect GitHub repository → Authorize with GitHub. Cancel once and check the localized cancellation message. Start again and approve.
 3. Before installing, verify the empty list. Open Install GitHub App in the new tab, choose an account and selected test repositories, then return and choose Authorize again. Organization approval may be required.
-4. Verify the expected GitHub login and active account names. Confirm the project remains disconnected without revisions or scans. Check both languages and themes.
-5. Revisit a consumed callback or wait over ten minutes before approval. Expect a restart notice. Try the project with another CodeAtlas account and verify access is denied. Avoid sharing callback URLs.
-6. Run `php artisan test --filter=GitHub` against the project test database. The tests use generated keys and fake HTTP responses. They do not validate your real GitHub credentials.
+4. Verify the login and account names. A sole installation and a sole accessible repository are selected automatically. With multiple repositories, type a mixed-case name or owner/name and choose an inline result with a click or the arrow keys and Enter. Try a nonexistent name. Change the repository or switch accounts and verify the old branch clears.
+5. Choose a repository and check its visibility and default branch. Switch repositories and check that the branch resets. Try an empty repository and a branch containing a slash. Confirm and compare the short SHA with the latest GitHub commit. Reload and reopen the picker before expiry. Confirm the project remains disconnected without revisions or scans.
+6. Cancel and confirm a new authorization is required. Repeat and let the ten-minute window expire. Try revoking access or deleting a test branch between listing and confirmation. Check the recovery messages in both languages and themes. Another CodeAtlas account must not see the project or its grant.
+7. Run `php artisan test --filter=GitHub` against the project test database and `npm run test:github`. The tests use generated keys and fake HTTP responses. They do not validate your real GitHub credentials.
 
 ## Official GitHub references
 
@@ -50,4 +65,7 @@ Use the same scheme, hostname and port in the browser, GitHub and CodeAtlas. For
 - [User authorization and PKCE](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
 - [App JWTs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app)
 - [User installations](https://docs.github.com/en/rest/apps/installations#list-app-installations-accessible-to-the-user-access-token)
+- [Repositories accessible to a user token](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-user-access-token)
+- [Branch listing and resolution](https://docs.github.com/en/rest/branches/branches)
+- [Acting on behalf of a user](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user)
 - [Installation tokens](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)

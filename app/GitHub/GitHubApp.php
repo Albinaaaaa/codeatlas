@@ -86,9 +86,10 @@ final class GitHubApp
         ]);
     }
 
-    /** @return array{login:string,installations:list<array{id:int,login:string,type:string}>} */
+    /** @return array<string,mixed> Server-only authorization data. */
     public function discover(#[SensitiveParameter] string $code, #[SensitiveParameter] string $verifier): array
     {
+        $started = now()->timestamp;
         $exchange = $this->request('/login/oauth/access_token', null, [
             'client_id' => config('services.github.client_id'),
             'client_secret' => config('services.github.client_secret'),
@@ -97,21 +98,33 @@ final class GitHubApp
             'code_verifier' => $verifier,
         ]);
         $token = $exchange['access_token'] ?? null;
-        if (isset($exchange['error']) || ! is_string($token) || $token === '' || ($exchange['expires_in'] ?? 1) <= 0) {
+        $lifetime = array_key_exists('expires_in', $exchange) ? $exchange['expires_in'] : 600;
+        if (isset($exchange['error']) || ! is_string($token) || ! preg_match('/^[!-~]+$/D', $token)
+            || ! is_int($lifetime) || $lifetime <= 0) {
             throw new RuntimeException('GitHub authorization failed.');
         }
 
-        $login = $this->request('/user', $token)['login'] ?? null;
-        if (! is_string($login) || $login === '') {
+        $user = $this->request('/user', $token);
+        if (! is_string($user['login'] ?? null) || $user['login'] === '' || ! is_int($user['id'] ?? null) || $user['id'] < 1) {
             throw new RuntimeException('Invalid GitHub identity.');
         }
 
+        return [
+            'login' => $user['login'], 'user_id' => $user['id'], 'token' => $token,
+            'expires_at' => $started + min(600, $lifetime),
+            'installations' => $this->installations($token),
+        ];
+    }
+
+    /** @return list<array{id:int,login:string,type:string}> */
+    public function installations(#[SensitiveParameter] string $token): array
+    {
         $installations = [];
         $seen = 0;
         for ($page = 1; $page <= 100; $page++) {
             $data = $this->request("/user/installations?per_page=100&page={$page}", $token);
             $items = $data['installations'] ?? null;
-            if (! is_array($items) || ! is_int($data['total_count'] ?? null)) {
+            if (! is_array($items) || ! array_is_list($items) || ! is_int($data['total_count'] ?? null) || $data['total_count'] < 0) {
                 break;
             }
             foreach ($items as $item) {
@@ -125,7 +138,7 @@ final class GitHubApp
             }
             $seen += count($items);
             if ($seen >= $data['total_count']) {
-                return ['login' => $login, 'installations' => array_values($installations)];
+                return array_values($installations);
             }
             if ($items === []) {
                 break;
@@ -136,10 +149,104 @@ final class GitHubApp
     }
 
     /**
-     * @param  array<string,mixed>|null  $body
-     * @return array<string,mixed>
+     * @param  array{id:int,login:string,type:string}  $installation
+     * @return list<array{id:int,owner:string,name:string,full_name:string,visibility:string,default_branch:?string}>
      */
-    private function request(string $path, #[SensitiveParameter] ?string $token, #[SensitiveParameter] ?array $body = null): array
+    public function repositories(#[SensitiveParameter] string $token, array $installation, ?int $wanted = null): array
+    {
+        $repositories = [];
+        $seen = 0;
+        for ($page = 1; $page <= 20; $page++) {
+            $data = $this->request("/user/installations/{$installation['id']}/repositories?per_page=100&page={$page}", $token);
+            $items = $data['repositories'] ?? null;
+            if (! is_array($items) || ! array_is_list($items) || ! is_int($data['total_count'] ?? null)
+                || $data['total_count'] < 0 || count($items) > 100) {
+                throw new RuntimeException('Invalid GitHub repository page.');
+            }
+            foreach ($items as $item) {
+                $owner = $item['owner']['login'] ?? null;
+                $name = $item['name'] ?? null;
+                $default = $item['default_branch'] ?? null;
+                if (! is_int($item['id'] ?? null) || $item['id'] < 1
+                    || ! is_string($owner) || ! preg_match('/^[a-z0-9_-]+$/iD', $owner)
+                    || ! is_string($name) || ! preg_match('/^(?!\.{1,2}$)[a-z0-9_.-]+$/iD', $name)
+                    || ($item['full_name'] ?? null) !== $owner.'/'.$name
+                    || ! in_array($item['visibility'] ?? null, ['public', 'private', 'internal'], true)
+                    || ($default !== null && ! is_string($default))) {
+                    throw new RuntimeException('Invalid GitHub repository.');
+                }
+                if (strcasecmp($owner, $installation['login']) !== 0 || ($item['permissions']['pull'] ?? true) !== true
+                    || ($wanted !== null && $item['id'] !== $wanted)) {
+                    continue;
+                }
+                $repositories[$item['id']] = [
+                    'id' => $item['id'], 'owner' => $owner, 'name' => $name, 'full_name' => $item['full_name'],
+                    'visibility' => $item['visibility'], 'default_branch' => $default,
+                ];
+            }
+            $seen += count($items);
+            if ($seen >= $data['total_count'] || ($wanted !== null && $repositories !== [])) {
+                return array_values($repositories);
+            }
+            if ($items === []) {
+                throw new RuntimeException('Incomplete GitHub repository page.');
+            }
+        }
+
+        throw new RuntimeException('Repository limit exceeded.', 413);
+    }
+
+    /** @return list<string> */
+    public function branches(#[SensitiveParameter] string $token, string $owner, string $name): array
+    {
+        $path = '/repos/'.rawurlencode($owner).'/'.rawurlencode($name).'/branches';
+        $branches = [];
+        for ($page = 1; $page <= 20; $page++) {
+            try {
+                $items = $this->request($path."?per_page=100&page={$page}", $token, next: $next);
+            } catch (RuntimeException $e) {
+                if ($e->getCode() === 409 && $page === 1) {
+                    return [];
+                }
+                throw $e;
+            }
+            if (! array_is_list($items) || count($items) > 100) {
+                throw new RuntimeException('Invalid GitHub branch page.');
+            }
+            foreach ($items as $item) {
+                if (! is_string($item['name'] ?? null) || $item['name'] === '') {
+                    throw new RuntimeException('Invalid GitHub branch.');
+                }
+                $branches[] = $item['name'];
+            }
+            if (! $next) {
+                return array_values(array_unique($branches));
+            }
+        }
+
+        throw new RuntimeException('Branch limit exceeded.', 413);
+    }
+
+    public function resolve(#[SensitiveParameter] string $token, string $owner, string $name, string $branch): string
+    {
+        $path = '/repos/'.rawurlencode($owner).'/'.rawurlencode($name).'/branches/'.rawurlencode($branch);
+        $data = $this->request($path, $token);
+        $sha = $data['commit']['sha'] ?? null;
+        if (($data['name'] ?? null) !== $branch || ! is_string($sha) || ! preg_match('/^[0-9a-f]{40}$/D', $sha)) {
+            throw new RuntimeException('Invalid GitHub branch head.');
+        }
+
+        return $sha;
+    }
+
+    /**
+     * @param  array<string,mixed>|null  $body
+     *
+     * @param-out bool $next
+     *
+     * @return array<array-key,mixed>
+     */
+    private function request(string $path, #[SensitiveParameter] ?string $token, #[SensitiveParameter] ?array $body = null, ?bool &$next = null): array
     {
         $client = Http::connectTimeout(3)->timeout(10)->withoutRedirecting()->withUserAgent('CodeAtlas');
         try {
@@ -155,8 +262,14 @@ final class GitHubApp
         }
 
         if (! $response->successful() || ! is_array($response->json())) {
-            throw new RuntimeException('GitHub request failed.', $response->status());
+            $status = $response->status();
+            if ($status === 403 && ($response->header('X-RateLimit-Remaining') === '0' || $response->header('Retry-After') !== '')) {
+                $status = 429;
+            }
+            throw new RuntimeException('GitHub request failed.', $status);
         }
+
+        $next = str_contains($response->header('Link'), 'rel="next"');
 
         return $response->json();
     }

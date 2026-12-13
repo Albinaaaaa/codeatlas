@@ -28,6 +28,11 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::post('projects/{project}/github/authorize', [GitHubAuthorizationController::class, 'start'])
         ->middleware(['can:update,project', 'throttle:10,1'])->name('projects.github.start');
     Route::get('github/callback', [GitHubAuthorizationController::class, 'callback'])->name('github.callback');
+    Route::prefix('projects/{project}/github')->middleware(['can:update,project', 'throttle:30,1,github-selection'])
+        ->controller(GitHubAuthorizationController::class)->group(function () {
+            Route::post('{operation}', 'select')->whereIn('operation', ['repositories', 'branches', 'confirm']);
+            Route::delete('selection', 'cancel');
+        });
 
     Route::prefix('projects/{project}/uploads')->middleware('can:update,project')
         ->controller(RepositoryUploadController::class)->group(function () {

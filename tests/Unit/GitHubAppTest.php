@@ -51,4 +51,25 @@ class GitHubAppTest extends TestCase
         $this->expectExceptionMessage('GitHub signing unavailable.');
         $app->jwt();
     }
+
+    public function test_branch_discovery_never_follows_external_links_or_returns_a_truncated_list(): void
+    {
+        Http::fake(['https://api.github.com/repos/alice/demo/branches*' => Http::response(
+            [['name' => 'main']], 200, ['Link' => '<https://example.org/next>; rel="next"']
+        )]);
+        try {
+            (new GitHubApp)->branches('temporary', 'alice', 'demo');
+            $this->fail('An incomplete list should be rejected.');
+        } catch (RuntimeException $error) {
+            $this->assertSame(413, $error->getCode());
+        }
+        Http::assertSentCount(20);
+    }
+
+    public function test_repository_discovery_rejects_incomplete_pages(): void
+    {
+        Http::fake(['*' => Http::response(['total_count' => 2, 'repositories' => []])]);
+        $this->expectException(RuntimeException::class);
+        (new GitHubApp)->repositories('temporary', ['id' => 10, 'login' => 'alice', 'type' => 'User']);
+    }
 }
