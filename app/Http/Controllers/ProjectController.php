@@ -102,7 +102,14 @@ class ProjectController extends Controller
         }
         $revision = $latestRun->revision ?? ($source === null ? $project->revisions()->latest('id')->first() : null);
 
+        $retry = $latestRun?->status === 'failed'
+            && ($source === null || $project->activeIndexRun()?->is($latestRun))
+            && str_starts_with($latestRun->revision->identifier, 'snapshot:sha256:')
+            ? ['url' => route('projects.indexing.retry', $project), 'revision_id' => $latestRun->project_revision_id, 'run_id' => $latestRun->id]
+            : null;
+
         return Inertia::render('projects/show', [
+            'indexingRetry' => $retry,
             'github' => fn () => $github->picker($project),
             'project' => [
                 ...$this->projectData($project),

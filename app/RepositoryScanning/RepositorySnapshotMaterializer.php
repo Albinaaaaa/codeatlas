@@ -19,6 +19,72 @@ final class RepositorySnapshotMaterializer
         private readonly Filesystem $files,
     ) {}
 
+    /** Resolve and verify a published snapshot without copying or repairing it. */
+    public function verify(ProjectRevision $revision): ResolvedRepositorySnapshot
+    {
+        $snapshot = $revision->getAttribute('metadata')['snapshot'] ?? [];
+        $relative = 'projects/'.$revision->project_id.'/revisions/'.$revision->id;
+        $fingerprint = $snapshot['fingerprint'] ?? '';
+        if (($snapshot['disk'] ?? null) !== 'repository_snapshots'
+            || ($snapshot['path'] ?? null) !== $relative
+            || ($snapshot['format_version'] ?? null) !== self::SNAPSHOT_FORMAT_VERSION
+            || ($snapshot['fingerprint_algorithm'] ?? null) !== 'sha256'
+            || ! is_string($fingerprint) || ! preg_match('/\A[a-f0-9]{64}\z/', $fingerprint)
+            || $revision->identifier !== 'snapshot:sha256:'.$fingerprint) {
+            throw RepositoryScanException::sourceUnavailable();
+        }
+
+        try {
+            $configured = config('filesystems.disks.repository_snapshots.root');
+            $root = is_string($configured) && trim($configured) !== '' ? realpath($configured) : false;
+            if ($root === false || ! is_dir($root)) {
+                throw RepositoryScanException::sourceUnavailable();
+            }
+            foreach (explode('/', $relative) as $part) {
+                $root .= DIRECTORY_SEPARATOR.$part;
+                if (is_link($root) || ! is_dir($root) || ! is_readable($root)) {
+                    throw RepositoryScanException::sourceUnavailable();
+                }
+            }
+            $manifest = [];
+            $entries = $size = 0;
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::SELF_FIRST,
+            );
+            foreach ($iterator as $entry) {
+                if (++$entries > $this->positiveConfig('max_entries') || $entry->isLink()) {
+                    throw RepositoryScanException::sourceUnavailable();
+                }
+                if ($entry->isDir()) {
+                    continue;
+                }
+                $path = str_replace(DIRECTORY_SEPARATOR, '/', substr($entry->getPathname(), strlen($root) + 1));
+                if (! $entry->isFile() || ! $this->isValidRelativePath($path)
+                    || count($manifest) >= ($snapshot['file_count'] ?? 0)
+                    || $entry->getSize() > ($snapshot['size_bytes'] ?? 0) - $size) {
+                    throw RepositoryScanException::sourceUnavailable();
+                }
+                $size += $entry->getSize();
+                $hash = @hash_file('sha256', $entry->getPathname());
+                if ($hash === false) {
+                    throw RepositoryScanException::sourceUnavailable();
+                }
+                $manifest[] = ['path' => $path, 'hash' => $hash, 'size' => $entry->getSize()];
+            }
+            usort($manifest, fn ($a, $b) => strcmp($a['path'], $b['path']));
+            if (count($manifest) !== ($snapshot['file_count'] ?? null)
+                || $size !== ($snapshot['size_bytes'] ?? null)
+                || ! hash_equals($fingerprint, $this->fingerprint($manifest))) {
+                throw RepositoryScanException::sourceUnavailable();
+            }
+
+            return new ResolvedRepositorySnapshot($revision, $root, $fingerprint, false, []);
+        } catch (Throwable) {
+            throw RepositoryScanException::sourceUnavailable();
+        }
+    }
+
     /** @param list<array{path:string,hash:string,size:int}>|null $expected */
     public function materialize(
         Project $project,

@@ -628,4 +628,37 @@ class GitHubSelectionTest extends TestCase
         $this->postJson($this->base.'/branches', self::REPO)->assertStatus(410);
         $this->postJson($this->base.'/sync')->assertConflict();
     }
+
+    public function test_github_indexing_retry_uses_the_snapshot_and_blocks_sync_during_recovery(): void
+    {
+        $selection = $this->prepareImport();
+        $this->download($this->archive(['a.txt' => 'original']));
+        $this->postJson($this->base.'/import', $selection)->assertNoContent();
+        $this->grantSync();
+        $source = $this->project->githubSource();
+        $old = $this->project->indexRuns()->sole();
+        Queue::pushed(IndexProjectRevisionStageJob::class)->sole()->failed();
+        $this->assertSame('failed', $old->refresh()->status);
+        $url = route('projects.indexing.retry', $this->project);
+        $body = ['revision_id' => $old->project_revision_id, 'run_id' => $old->id];
+        $httpCount = Http::recorded()->count();
+        $lock = Cache::lock("github:import:{$this->project->id}", 90);
+        $this->assertTrue($lock->get());
+        $this->postJson($url, $body)->assertConflict()->assertJsonPath('state', 'busy');
+        $lock->release();
+        $this->postJson($url, $body)->assertAccepted()->assertJsonPath('state', 'accepted');
+        Http::assertSentCount($httpCount);
+        $active = $source->refresh()->metadata;
+        $this->assertSame(self::SHA, $active['sha']);
+        $this->assertSame($old->project_revision_id, $active['revision_id']);
+        $this->assertNotSame($old->id, $active['run_id']);
+        $this->postJson($url, $body)->assertConflict()->assertJsonPath('state', 'running');
+        $this->queueBranchHead(str_repeat('b', 40));
+        $this->postJson($this->base.'/sync')->assertConflict();
+        $this->finishIndexing($active['run_id']);
+        $this->assertDatabaseHas('index_runs', ['id' => $active['run_id'], 'status' => 'completed']);
+        $this->assertDatabaseHas('index_runs', ['id' => $old->id, 'status' => 'failed']);
+        $this->assertDatabaseCount('project_sources', 1);
+        $this->assertDatabaseCount('project_revisions', 1);
+    }
 }

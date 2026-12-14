@@ -38,7 +38,7 @@ final class GenerateProjectProfile
         DB::transaction(function () use ($revision, $revisionId, $files, $phpFiles, $routes, $models, $tables, $hasLaravelFacts, $technologies): void {
             $project = $revision->project()->lockForUpdate()->firstOrFail();
             $profileMetadata = $project->profile?->getAttribute('metadata');
-            $pinned = $project->pinnedRevisionId();
+            $pinned = $project->pinnedRevisionId() ?? $project->activeIndexRun()?->project_revision_id;
             if ($pinned !== null ? $pinned !== $revisionId : (int) ($profileMetadata['project_revision_id'] ?? 0) > $revisionId) {
                 return;
             }

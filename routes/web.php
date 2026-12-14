@@ -15,6 +15,7 @@ use App\Http\Controllers\Research\EvaluationController;
 use App\Http\Controllers\Research\EvidenceController;
 use App\Http\Controllers\Research\ExperimentController;
 use App\Http\Controllers\Research\ResultsController;
+use App\Http\Controllers\RetryProjectIndexingController;
 use Illuminate\Support\Facades\Route;
 
 Route::inertia('/', 'welcome')->name('home');
@@ -27,6 +28,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
 
     Route::post('projects/{project}/github/authorize', [GitHubAuthorizationController::class, 'start'])
         ->middleware(['can:update,project', 'throttle:10,1'])->name('projects.github.start');
+    Route::post('projects/{project}/indexing/retry', RetryProjectIndexingController::class)
+        ->middleware('throttle:10,1,indexing-retry')->name('projects.indexing.retry');
     Route::get('github/callback', [GitHubAuthorizationController::class, 'callback'])->name('github.callback');
     Route::prefix('projects/{project}/github')->middleware(['can:update,project', 'throttle:30,1,github-selection'])
         ->controller(GitHubAuthorizationController::class)->group(function () {

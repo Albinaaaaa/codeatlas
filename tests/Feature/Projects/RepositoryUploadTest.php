@@ -340,4 +340,79 @@ class RepositoryUploadTest extends TestCase
         $disk->assertMissing(basename($new).'/0');
         $snapshot->assertExists(basename($old).'/0');
     }
+
+    public function test_retry_rebuilds_partial_uploaded_analysis_and_answers_from_the_same_revision(): void
+    {
+        $files = [];
+        foreach (File::allFiles(base_path('tests/Fixtures/Repositories/laravel-orders')) as $file) {
+            $files[str_replace(DIRECTORY_SEPARATOR, '/', $file->getRelativePathname())] = $file->getContents();
+        }
+        $url = $this->ready($files);
+        $receipt = $this->postJson($url.'/publish')->assertOk()->json();
+        $project = $this->owner->projects()->sole();
+        $revision = $receipt['project_revision_id'];
+        $old = $receipt['index_run_id'];
+        $first = Queue::pushed(IndexProjectRevisionStageJob::class)->sole();
+        $first->handle(app(RunProjectIndexingStage::class));
+        $partial = DB::table('code_files')->where('project_revision_id', $revision)->where('path', 'routes/web.php');
+        $this->assertTrue($partial->exists());
+        $partial->update(['content_hash' => str_repeat('0', 64)]);
+        Queue::pushed(IndexProjectRevisionStageJob::class)->last()->failed();
+
+        $endpoint = route('projects.indexing.retry', $project);
+        $body = ['revision_id' => $revision, 'run_id' => $old];
+        $this->actingAs(User::factory()->create())->postJson($endpoint, $body)->assertForbidden();
+        $this->actingAs($this->owner)->postJson($endpoint, ['revision_id' => $revision + 1] + $body)
+            ->assertConflict()->assertJsonPath('state', 'inactive');
+        $snapshot = $project->revisions()->sole()->metadata['snapshot']['path'];
+        $disk = Storage::disk('repository_snapshots');
+        $original = $disk->get($snapshot.'/routes/web.php');
+        $disk->put($snapshot.'/routes/web.php', 'changed');
+        $this->postJson($endpoint, $body)->assertUnprocessable()->assertJsonPath('state', 'unavailable');
+        $disk->delete($snapshot.'/routes/web.php');
+        $this->postJson($endpoint, $body)->assertUnprocessable()->assertJsonPath('state', 'unavailable');
+        $disk->put($snapshot.'/routes/web.php', $original);
+        Queue::assertPushed(IndexProjectRevisionStageJob::class, 2);
+        $this->postJson($endpoint, $body)->assertAccepted();
+        $run = $project->activeIndexRun()->id;
+        $this->postJson($endpoint, $body)->assertConflict()->assertJsonPath('state', 'running');
+        for ($i = 0; $i < 8; $i++) {
+            Queue::pushed(IndexProjectRevisionStageJob::class)->where('indexRunId', $run)->values()[$i]->handle(app(RunProjectIndexingStage::class));
+        }
+        $this->assertSame(hash('sha256', $original), $partial->value('content_hash'));
+        $this->assertDatabaseHas('index_runs', ['id' => $old, 'status' => 'failed']);
+        $this->assertDatabaseHas('index_runs', ['id' => $run, 'status' => 'completed', 'project_revision_id' => $revision]);
+        $this->assertDatabaseCount('project_revisions', 1);
+        $this->assertDatabaseCount('repository_uploads', 1);
+        $this->assertDatabaseHas('laravel_routes', ['project_revision_id' => $revision, 'name' => 'orders.index']);
+        Http::preventStrayRequests();
+        Http::fake([
+            '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']]),
+            '*/api/generate' => Http::response(['model' => 'qwen2.5-coder:1.5b', 'done' => true, 'done_reason' => 'stop', 'response' => 'GET /orders.']),
+        ]);
+        $id = $this->postJson(route('projects.ask.store', $project), [
+            'revision_id' => $revision, 'question' => 'Which route lists orders?', 'model' => 'qwen2.5-coder:1.5b', 'idempotency_key' => (string) Str::uuid(),
+        ])->assertAccepted()->json('id');
+        $question = RepositoryQuestion::where('public_id', $id)->sole();
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        $this->assertSame('completed', $question->refresh()->status);
+        $this->assertContains('routes/web.php', array_column($question->source_chunks, 'path'));
+    }
+
+    public function test_retry_returns_an_error_if_the_queue_rejects_the_job(): void
+    {
+        $url = $this->ready(['README.md' => 'Content']);
+        $receipt = $this->postJson($url.'/publish')->assertOk()->json();
+        $project = $this->owner->projects()->sole();
+        Queue::pushed(IndexProjectRevisionStageJob::class)->sole()->failed();
+        Queue::shouldReceive('pushOn')->once()->andThrow(new \RuntimeException('Queue unavailable'));
+        $this->postJson(route('projects.indexing.retry', $project), [
+            'revision_id' => $receipt['project_revision_id'], 'run_id' => $receipt['index_run_id'],
+        ])->assertStatus(503)->assertJsonPath('state', 'dispatch_failed');
+        $run = $project->activeIndexRun();
+        $this->assertSame('failed', $run->status);
+        $this->assertSame('failed', $run->steps()->where('name', 'scan')->sole()->status);
+        $this->assertDatabaseCount('index_runs', 2);
+        $this->assertDatabaseCount('project_revisions', 1);
+    }
 }

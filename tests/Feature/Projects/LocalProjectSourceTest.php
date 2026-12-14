@@ -2,12 +2,17 @@
 
 namespace Tests\Feature\Projects;
 
+use App\Actions\Projects\RunProjectIndexingStage;
+use App\Actions\Projects\ScanProjectRepository;
 use App\Enums\ProjectSourceType;
+use App\Jobs\IndexProjectRevisionStageJob;
 use App\Models\LocalProjectSource;
 use App\Models\Project;
 use App\Models\ProjectSource;
 use App\Models\User;
 use App\ProjectSources\LocalDirectorySource;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia as Assert;
 use Tests\RefreshDatabase;
 use Tests\TestCase;
@@ -490,6 +495,37 @@ class LocalProjectSourceTest extends TestCase
         ]);
 
         return $root;
+    }
+
+    public function test_retry_local_indexing_reads_the_original_snapshot_after_live_files_change(): void
+    {
+        Queue::fake();
+        $root = $this->temporaryDirectory();
+        $path = $this->file($this->directory($root, 'example'), 'README.md');
+        config([
+            'codeatlas.local_source_enabled' => true,
+            'codeatlas.local_source_root' => $root,
+            'filesystems.disks.repository_snapshots.root' => Storage::fake('repository_snapshots')->path(''),
+        ]);
+        $owner = User::factory()->create();
+        $project = $owner->projects()->create(['name' => 'Local recovery', 'slug' => 'local-recovery']);
+        $source = app(LocalDirectorySource::class)->connect($project, 'example');
+        $run = app(ScanProjectRepository::class)->start($project);
+        $job = Queue::pushed(IndexProjectRevisionStageJob::class)->sole();
+        $job->failed();
+        file_put_contents($path, 'changed live content');
+        $endpoint = route('projects.indexing.retry', $project);
+        $body = ['revision_id' => $run->project_revision_id, 'run_id' => $run->id];
+        $this->actingAs($owner)->postJson($endpoint, $body)->assertAccepted();
+        $new = $project->activeIndexRun();
+        $this->assertSame($run->project_revision_id, $new->project_revision_id);
+        Queue::pushed(IndexProjectRevisionStageJob::class)->last()->handle(app(RunProjectIndexingStage::class));
+        $this->assertDatabaseHas('code_files', ['project_revision_id' => $run->project_revision_id, 'path' => 'README.md', 'content_hash' => hash('sha256', 'test')]);
+        $this->assertSame($source->id, $project->connectedSources()->sole()->id);
+        $this->assertDatabaseCount('project_revisions', 1);
+        $this->assertDatabaseHas('index_runs', ['id' => $run->id, 'status' => 'failed']);
+        app(LocalDirectorySource::class)->disconnect($project);
+        $this->postJson($endpoint, $body)->assertConflict()->assertJsonPath('state', 'inactive');
     }
 
     private function temporaryDirectory(): string

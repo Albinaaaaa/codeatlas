@@ -62,7 +62,46 @@ class Project extends Model
 
     public function pinnedRevisionId(): ?int
     {
-        return $this->githubSource()?->getAttribute('metadata')['revision_id'] ?? null;
+        $github = $this->githubSource();
+        if ($github !== null) {
+            return $github->getAttribute('metadata')['revision_id'] ?? null;
+        }
+
+        return $this->activeUpload()?->project_revision_id;
+    }
+
+    public function activeUpload(): ?RepositoryUpload
+    {
+        return RepositoryUpload::query()->where('project_id', $this->id)->where('active', true)->first();
+    }
+
+    public function activeIndexRun(): ?IndexRun
+    {
+        $github = $this->githubSource();
+        if ($github !== null) {
+            $metadata = $github->getAttribute('metadata');
+
+            return $this->indexRuns()->where('project_revision_id', $metadata['revision_id'])
+                ->whereHas('revision', fn ($query) => $query->where('project_source_id', $github->id))
+                ->find($metadata['run_id']);
+        }
+
+        $upload = $this->activeUpload();
+        if ($upload !== null) {
+            return $this->indexRuns()->where('project_revision_id', $upload->project_revision_id)
+                ->whereHas('revision', fn ($query) => $query->where('project_source_id', $upload->project_source_id))
+                ->find($upload->index_run_id);
+        }
+
+        $local = $this->connectedSources()->where('type', ProjectSourceType::LocalDirectory->value)->with('local')->first();
+        if ($local === null || ! config('codeatlas.local_source_enabled')) {
+            return null;
+        }
+
+        $run = $this->indexRuns()->whereHas('revision', fn ($query) => $query->where('project_source_id', $local->id))
+            ->with('revision')->latest('id')->first();
+
+        return $run?->revision->getAttribute('metadata')['source_directory'] === $local->local?->path ? $run : null;
     }
 
     /** @return HasMany<ProjectRevision, $this> */

@@ -7,6 +7,7 @@ use App\Models\IndexRun;
 use App\Models\ProjectRevision;
 use App\PhpAnalysis\PhpRevisionAnalyzer;
 use App\RepositoryScanning\RepositoryInventoryScanner;
+use App\RepositoryScanning\RepositorySnapshotMaterializer;
 use App\RepositoryScanning\ResolvedRepositorySnapshot;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
@@ -21,6 +22,7 @@ final class RunProjectIndexingStage
         private readonly RepositoryInventoryScanner $scanner,
         private readonly PhpRevisionAnalyzer $phpAnalyzer,
         private readonly GenerateProjectProfile $generateProjectProfile,
+        private readonly RepositorySnapshotMaterializer $snapshots,
     ) {}
 
     public function handle(int $revisionId, int $runId, string $stage): void
@@ -31,11 +33,16 @@ final class RunProjectIndexingStage
 
         $revision = ProjectRevision::query()->findOrFail($revisionId);
         $run = IndexRun::query()->whereKey($runId)->where('project_id', $revision->project_id)->where('project_revision_id', $revision->id)->firstOrFail();
+        if (! in_array($run->status, ['pending', 'running'], true)) {
+            return;
+        }
         $step = $run->steps()->where('name', $stage)->firstOrFail();
         $step->update(['status' => 'running', 'started_at' => now(), 'failure_reason' => null]);
 
         try {
-            $snapshot = $this->snapshot($revision);
+            $snapshot = $stage === 'scan' && $run->trigger === 'retry'
+                ? $this->snapshots->verify($revision)
+                : $this->snapshot($revision);
             $metadata = [];
             $records = 0;
             if ($stage === 'scan') {

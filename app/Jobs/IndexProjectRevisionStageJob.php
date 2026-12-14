@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Actions\Projects\RunProjectIndexingStage;
+use App\Models\IndexRun;
 use App\Models\IndexRunStep;
 use App\Models\RepositoryUpload;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -39,7 +40,11 @@ final class IndexProjectRevisionStageJob implements ShouldBeUnique, ShouldQueue
         if ((isset($this->uploadId) || $this->claimScan) && ! DB::transaction(function (): bool {
             if (isset($this->uploadId)) {
                 $receipt = RepositoryUpload::query()->where('project_revision_id', $this->revisionId)
-                    ->where('index_run_id', $this->indexRunId)->lockForUpdate()->findOrFail($this->uploadId);
+                    ->where('index_run_id', $this->indexRunId)->lockForUpdate()->find($this->uploadId);
+                if ($receipt === null) {
+                    return false;
+                }
+
                 $receipt->update(['enqueued' => true]);
             }
 
@@ -49,6 +54,12 @@ final class IndexProjectRevisionStageJob implements ShouldBeUnique, ShouldQueue
             return;
         }
         $runner->handle($this->revisionId, $this->indexRunId, $this->stage);
+    }
+
+    public function failed(): void
+    {
+        IndexRun::query()->where('project_revision_id', $this->revisionId)->find($this->indexRunId)
+            ?->failPendingStage($this->stage, 'The indexing job could not finish.', pendingOnly: false);
     }
 
     public function uniqueId(): string

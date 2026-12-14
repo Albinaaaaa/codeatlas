@@ -33,6 +33,7 @@ final class UploadedDirectorySource
             Project::query()->lockForUpdate()->findOrFail($project->id);
             $upload = RepositoryUpload::query()->where('project_id', $project->id)->lockForUpdate()->findOrFail($id);
             if ($upload->state !== 'published') {
+                abort_if($project->indexRuns()->where('trigger', 'retry')->whereIn('status', ['pending', 'running'])->exists(), 409, 'Indexing recovery is in progress.');
                 abort_if($upload->expires_at->isPast(), 410);
                 abort_unless($upload->state === 'ready', 409, 'Complete the upload before publishing.');
                 abort_if($project->connectedSources()->where('type', '!=', ProjectSourceType::UploadedDirectory->value)->exists(), 409, 'Disconnect the active source first.');

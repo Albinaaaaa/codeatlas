@@ -15,6 +15,7 @@ use App\RepositoryScanning\Exceptions\RepositoryScanException;
 use App\RepositoryScanning\RepositoryInventoryScanner;
 use App\RepositoryScanning\RepositoryPreparationIssue;
 use App\RepositoryScanning\ResolvedRepositorySnapshot;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 final class ScanProjectRepository
@@ -37,12 +38,14 @@ final class ScanProjectRepository
         $source = $this->sourceFor($project);
 
         $snapshot = $this->prepareLocalDirectory->prepare($project, $source);
-        $run = new IndexRun([
-            'status' => 'pending',
-            'trigger' => 'manual',
-        ]);
-        $run->project()->associate($project);
-        $snapshot->revision->indexRuns()->save($run);
+        $run = DB::transaction(function () use ($project, $source, $snapshot) {
+            $this->assertLocalScanCanStart($project, $source);
+            $run = new IndexRun(['status' => 'pending', 'trigger' => 'manual']);
+            $run->project()->associate($project);
+            $snapshot->revision->indexRuns()->save($run);
+
+            return $run;
+        });
 
         $step = new IndexRunStep([
             'name' => 'repository_inventory',
@@ -148,15 +151,30 @@ final class ScanProjectRepository
     {
         $source = $this->sourceFor($project);
         $snapshot = $this->prepareLocalDirectory->prepare($project, $source);
-        $run = $this->createIndexRun($project, $snapshot);
-        IndexProjectRevisionStageJob::dispatch($snapshot->revision->id, $run->id, 'scan')->onQueue('indexing');
+        $run = DB::transaction(function () use ($project, $source, $snapshot) {
+            $this->assertLocalScanCanStart($project, $source);
+            $run = $this->createIndexRun($project, $snapshot);
+            IndexProjectRevisionStageJob::dispatch($snapshot->revision->id, $run->id, 'scan')->onQueue('indexing')->afterCommit();
+
+            return $run;
+        });
 
         return $run;
     }
 
-    public function createIndexRun(Project $project, ResolvedRepositorySnapshot $snapshot): IndexRun
+    private function assertLocalScanCanStart(Project $project, ProjectSource $source): void
     {
-        $run = new IndexRun(['status' => 'pending', 'trigger' => 'manual']);
+        Project::query()->lockForUpdate()->findOrFail($project->id);
+        $active = $this->sourceFor($project);
+        if (! $active->is($source) || $active->local?->path !== $source->local?->path
+            || $project->indexRuns()->where('trigger', 'retry')->whereIn('status', ['pending', 'running'])->exists()) {
+            throw RepositoryScanException::sourceUnavailable();
+        }
+    }
+
+    public function createIndexRun(Project $project, ResolvedRepositorySnapshot $snapshot, string $trigger = 'manual'): IndexRun
+    {
+        $run = new IndexRun(['status' => 'pending', 'trigger' => $trigger]);
         $run->project()->associate($project);
         $snapshot->revision->indexRuns()->save($run);
 

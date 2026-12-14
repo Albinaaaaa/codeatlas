@@ -5,6 +5,8 @@ import GitHubSourcePanel from '@/components/projects/github-source-panel';
 import type { GitHubSource } from '@/components/projects/github-source-panel';
 import LocalSourcePanel from '@/components/projects/local-source-panel';
 import ModelsPanel from '@/components/projects/models-panel';
+import RetryIndexing from '@/components/projects/retry-indexing';
+import type { IndexingRetry } from '@/components/projects/retry-indexing';
 import SourcePicker from '@/components/projects/source-picker';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -22,6 +24,7 @@ import type {
 } from '@/types/local-project-source';
 
 type Props = {
+    indexingRetry?: IndexingRetry | null;
     project: ProjectSummary & {
         source:
             LocalProjectSourceSummary | UploadedSource | GitHubSource | null;
@@ -116,6 +119,7 @@ function formatDate(date: string, locale: Locale): string {
 export default function ProjectsShow({
     project,
     uploadOptions,
+    indexingRetry,
     github,
     sourceEndpoints,
     localSourceEnabled,
@@ -437,6 +441,9 @@ export default function ProjectsShow({
                                 : null
                         }
                     />
+                )}
+                {project.source && indexingRetry && (
+                    <RetryIndexing retry={indexingRetry} />
                 )}
                 {!project.source && (
                     <SourcePicker

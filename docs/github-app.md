@@ -78,7 +78,7 @@ A random private directory on `repository_uploads` holds the archive and validat
 
 The shared project row lock serializes local, browser and GitHub publication. Strict snapshot materialization verifies the sorted path, byte size and SHA-256 manifest, publishes atomically and checks existing content on reuse. The source stores the stable GitHub repository ID in external_id. Metadata records the app, installation, owner, name, visibility, selected branch, SHA, import time, active revision and run IDs and file counts. No credential enters these records or the job.
 
-The snapshot fingerprint identifies accepted content within a project and source. The first commit stays in commit_hash. The branch column holds the first branch when it fits 255 characters. Revision metadata github_imports preserves each distinct SHA and full branch pair. The active source supplies current provenance to the overview. Identical content reuses the revision and any running or completed run. A failed run is retried by disconnecting and importing again. Enqueueing follows commit. Workers read only the snapshot. The existing analyzers, chunking and Ask AI use the same revision. An enqueue failure is recorded as failed. If a request loses its response, reload the project before retrying.
+The snapshot fingerprint identifies accepted content within a project and source. The first commit stays in commit_hash. The branch column holds the first branch when it fits 255 characters. Revision metadata github_imports preserves each distinct SHA and full branch pair. The active source supplies current provenance to the overview. Identical content reuses the revision and any running or completed run. Use **Retry indexing** for a failed run with a valid snapshot. Enqueueing follows commit. Workers read only the snapshot. The existing analyzers, chunking and Ask AI use the same revision. An enqueue failure is recorded as failed. If a request loses its response, reload the project before retrying.
 
 DELETE `/projects/{project}/github/source/{run}` deactivates the source and keeps revisions, snapshots and analysis. Revoking GitHub access does not erase existing private copies. Use **Sync repository** on the connected source to check its configured branch.
 
@@ -92,7 +92,24 @@ DELETE `/projects/{project}/github/source/{run}` deactivates the source and keep
 
 POST `/projects/{project}/github/sync` takes no repository or branch input. Sync authorization uses the existing state, PKCE and encrypted cache, bound to the session, user, project, connected source and connection generation. Initial connection grants cannot be used for sync. Disconnect and reconnect invalidate older grants, including for the same repository. A successful check can reuse its grant until its original deadline.
 
-The server resolves the current branch using the user token and stable repository ID. Equal SHAs skip archive download and indexing. Any different SHA, including a force push, uses the pinned archive import and the same resource limits. The project import lock serializes downloads. Changed commits wait for running indexing to finish. Publication locks the project and rechecks connection identity, prior SHA and grant. A failed download leaves the previous revision active. Indexing failure after publication is shown separately and retains the existing disconnect/reimport recovery. All checks are user-initiated.
+The server resolves the current branch using the user token and stable repository ID. Equal SHAs skip archive download and indexing. Any different SHA, including a force push, uses the pinned archive import and the same resource limits. The project import lock serializes downloads. Changed commits wait for running indexing to finish. Publication locks the project and rechecks connection identity, prior SHA and grant. A failed download leaves the previous revision active. Indexing failure after publication is shown separately with a retry action. All checks are user-initiated.
+
+## Retry repository indexing
+
+On the project page, use **Retry indexing** when the active revision's latest attempt has failed. The owner can retry GitHub, uploaded and local directory revisions that have verified private snapshots. The request identifies the current revision and failed attempt. It uses the already stored files and keeps the source, revision, snapshot and prior attempts. No source credential or upload is involved. For local directories this action reads the original capture, even if the workspace has changed. Use **Scan repository** to capture new local content.
+
+The server checks that the snapshot path belongs to the project and revision, rejects symlinks and verifies the sorted paths, file sizes and SHA-256 fingerprint. Missing or altered snapshots require restoration from trusted storage or a fresh scan/import. The worker verifies the snapshot again at the start of recovery.
+
+Recovery creates a new run and restarts at inventory. Inventory reconciles files for the same revision and analyzers rebuild revision-scoped results. Completed runs on other revisions keep their analysis. Ask AI offers revisions with a completed run and defaults to the active one when ready. The normal polling refreshes the project after analysis completes. A retry is rejected while indexing is queued or running. The project lock protects the active attempt and coordinates with GitHub import and synchronization. Dispatch follows the commit.
+
+To test manually in a development project:
+
+1. Connect a test source and pick a failed indexing run with its snapshot still present. A worker failure before completion can produce this state.
+2. Select **Retry indexing** and wait for the status to complete. Verify the same document paths, repository source and revision. For GitHub, check that the SHA remains the same.
+3. Verify a route or model in the overview and ask a question that cites it. Check that a missing snapshot returns an error and queues no work.
+4. For a local source, edit a workspace file after the failure. Retry uses the original file from the snapshot. Run a regular scan to index the edit.
+
+A run whose worker disappears without recording a failure remains ineligible while marked running. Restore normal queue operation and inspect the failed job before retrying.
 
 ## Manual verification
 

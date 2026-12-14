@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
 
 class IndexRun extends Model
 {
@@ -17,6 +18,17 @@ class IndexRun extends Model
         'failure_reason',
         'statistics',
     ];
+
+    public function failPendingStage(string $stage, string $reason, bool $pendingOnly = true): void
+    {
+        DB::transaction(function () use ($stage, $reason, $pendingOnly) {
+            if ($this->steps()->where('name', $stage)->whereIn('status', $pendingOnly ? ['pending'] : ['pending', 'running'])
+                ->update(['status' => 'failed', 'completed_at' => now(), 'failure_reason' => $reason]) === 1) {
+                self::query()->whereKey($this->id)->whereIn('status', ['pending', 'running'])
+                    ->update(['status' => 'failed', 'completed_at' => now(), 'failure_reason' => $reason]);
+            }
+        });
+    }
 
     /** @return BelongsTo<Project, $this> */
     public function project(): BelongsTo
