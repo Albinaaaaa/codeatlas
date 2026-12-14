@@ -31,6 +31,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::prefix('projects/{project}/github')->middleware(['can:update,project', 'throttle:30,1,github-selection'])
         ->controller(GitHubAuthorizationController::class)->group(function () {
             Route::post('{operation}', 'select')->whereIn('operation', ['repositories', 'branches', 'confirm']);
+            Route::post('sync/authorize', 'start')->name('projects.github.sync.authorize');
+            Route::post('sync', 'import')->middleware('throttle:5,1,github-import')->name('projects.github.sync');
             Route::post('import', 'import')->middleware('throttle:5,1,github-import');
             Route::delete('source/{run}', 'disconnect')->whereNumber('run');
             Route::delete('selection', 'cancel');

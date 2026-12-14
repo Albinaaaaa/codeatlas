@@ -521,4 +521,111 @@ class GitHubSelectionTest extends TestCase
         $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
         Queue::assertNothingPushed();
     }
+
+    private function connectedForSync(): void
+    {
+        $selection = $this->prepareImport();
+        $this->download($this->archive(['a.txt' => 'original']));
+        $this->postJson($this->base.'/import', $selection)->assertNoContent();
+        $this->finishIndexing($this->project->indexRuns()->sole()->id);
+    }
+
+    private function finishIndexing(int $id): void
+    {
+        for ($i = 0; $i < 8; $i++) {
+            Queue::pushed(IndexProjectRevisionStageJob::class)->where('indexRunId', $id)->values()[$i]->handle(app(RunProjectIndexingStage::class));
+        }
+    }
+
+    private function grantSync(): void
+    {
+        $auth = $this->post($this->base.'/sync/authorize')->assertRedirect();
+        parse_str(parse_url($auth->headers->get('Location'), PHP_URL_QUERY), $params);
+        $this->api->push(['access_token' => 'sync-marker', 'expires_in' => 3600])->push(['id' => 75, 'login' => 'alice'])->push(self::INSTALLATIONS);
+        $this->get(route('github.callback', ['state' => $params['state'], 'code' => 'temporary']))->assertRedirectToRoute('projects.show', $this->project);
+    }
+
+    private function queueBranchHead(string $sha): void
+    {
+        $this->access($this->repo(name: 'renamed'))->push(['name' => self::CHOICE['branch'], 'commit' => ['sha' => $sha]]);
+    }
+
+    public function test_sync_checks_head_and_reuses_historical_content_without_duplicate_indexing(): void
+    {
+        $this->connectedForSync();
+        $source = $this->project->githubSource();
+        $original = $this->project->pinnedRevisionId();
+        $this->postJson($this->base.'/sync')->assertStatus(410);
+        $this->grantSync();
+        $this->queueBranchHead(self::SHA);
+        $this->postJson($this->base.'/sync')->assertOk()->assertJsonPath('status', 'up_to_date');
+        $this->assertNotNull($source->refresh()->metadata['checked_at']);
+        $this->assertSame('alice/renamed', $source->metadata['full_name']);
+        $second = str_repeat('b', 40);
+        $third = str_repeat('c', 40);
+        foreach ([[$second, 'original', 'reused'], [$third, 'updated', 'updated'], [self::SHA, 'original', 'reused']] as [$sha,$text,$status]) {
+            $this->queueBranchHead($sha);
+            $this->api->push('', 302, ['Location' => "https://codeload.github.com/alice/renamed/zip/$sha"])->push($this->archive(['a.txt' => $text, '.env' => $sha], $sha));
+            $this->access($this->repo(name: 'renamed'));
+            $this->postJson($this->base.'/sync')->assertOk()->assertJsonPath('status', $status)->assertJsonPath('sha', $sha)->assertDontSee('sync-marker');
+            $this->assertSame($sha, $source->refresh()->metadata['sha']);
+            if ($status === 'updated') {
+                $this->finishIndexing($source->metadata['run_id']);
+            }
+            Http::assertSent(fn (Request $r) => $r->url() === "https://api.github.com/repos/alice/renamed/zipball/$sha" && $r->hasHeader('Authorization', 'Bearer sync-marker'));
+            $this->travel(61)->seconds();
+        }
+        $this->assertSame($original, $this->project->pinnedRevisionId());
+        $this->assertSame($original, $this->project->profile()->firstOrFail()->metadata['project_revision_id']);
+        $this->assertCount(2, $this->project->revisions()->findOrFail($original)->metadata['github_imports']);
+        $this->assertDatabaseCount('project_sources', 1);
+        $this->assertDatabaseCount('index_runs', 2);
+    }
+
+    public function test_connection_replaced_during_sync_cannot_publish_the_download(): void
+    {
+        $this->connectedForSync();
+        $this->grantSync();
+        $source = $this->project->githubSource();
+        $original = $source->metadata;
+        $sha = str_repeat('c', 40);
+        $this->queueBranchHead($sha);
+        $this->api->push('', 302, ['Location' => "https://codeload.github.com/alice/renamed/zip/$sha"])
+            ->pushResponse(function () use ($source, $original, $sha) {
+                $source->update(['metadata' => ['generation' => 'replacement'] + $original]);
+
+                return Http::response($this->archive(['a.txt' => 'changed'], $sha));
+            });
+        $this->access($this->repo(name: 'renamed'));
+        $this->postJson($this->base.'/sync')->assertConflict();
+        $this->assertSame($original['sha'], $source->refresh()->metadata['sha']);
+        $this->assertDatabaseCount('project_revisions', 1);
+        $this->assertDatabaseCount('index_runs', 1);
+        $this->assertSame([], Storage::disk('repository_uploads')->allDirectories());
+        $this->postJson($this->base.'/sync')->assertStatus(410);
+    }
+
+    public function test_sync_rejects_tampering_expiration_and_stale_connection(): void
+    {
+        $this->connectedForSync();
+        $this->grantSync();
+        $this->postJson($this->base.'/sync', ['repository_id' => 10])->assertUnprocessable();
+        $owner = $this->project->owner;
+        $this->actingAs(User::factory()->create())->postJson($this->base.'/sync')->assertForbidden();
+        $this->actingAs($owner);
+        $before = $this->project->githubSource()->metadata;
+        $this->access()->pushStatus(404);
+        $this->postJson($this->base.'/sync')->assertNotFound();
+        $this->assertSame($before, $this->project->githubSource()->metadata);
+        $this->api->pushStatus(401);
+        $this->postJson($this->base.'/sync')->assertStatus(410);
+        $this->assertFalse(Cache::has($this->key));
+        $this->grantSync();
+        $this->travel(601)->seconds();
+        $this->postJson($this->base.'/sync')->assertStatus(410);
+        $this->grantSync();
+        $this->deleteJson($this->base.'/source/'.$before['run_id'])->assertNoContent();
+        $this->postJson($this->base.'/branches', self::REPO)->assertStatus(410);
+        $this->postJson($this->base.'/sync')->assertConflict();
+    }
 }

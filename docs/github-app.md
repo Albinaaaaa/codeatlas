@@ -80,7 +80,19 @@ The shared project row lock serializes local, browser and GitHub publication. St
 
 The snapshot fingerprint identifies accepted content within a project and source. The first commit stays in commit_hash. The branch column holds the first branch when it fits 255 characters. Revision metadata github_imports preserves each distinct SHA and full branch pair. The active source supplies current provenance to the overview. Identical content reuses the revision and any running or completed run. A failed run is retried by disconnecting and importing again. Enqueueing follows commit. Workers read only the snapshot. The existing analyzers, chunking and Ask AI use the same revision. An enqueue failure is recorded as failed. If a request loses its response, reload the project before retrying.
 
-DELETE `/projects/{project}/github/source/{run}` deactivates the source and keeps revisions, snapshots and analysis. Revoking GitHub access does not erase existing private copies. There is no synchronization, webhook or background download.
+DELETE `/projects/{project}/github/source/{run}` deactivates the source and keeps revisions, snapshots and analysis. Revoking GitHub access does not erase existing private copies. Use **Sync repository** on the connected source to check its configured branch.
+
+## Manual synchronization
+
+1. Open the connected project after indexing finishes and choose **Sync repository**. If prompted, authorize GitHub. The callback resumes the check without asking for a repository or branch.
+2. With an unchanged branch, verify the up-to-date message and last successful check time. This timestamp records either verified equality with the branch HEAD or successful publication. Indexing has its own status.
+3. Push a change to a test repository and synchronize again. Compare the previous and current SHA, wait for indexing and verify a changed route or Ask AI citation.
+4. Change only an excluded file and repeat. The new SHA shares the content revision and its completed analysis. Returning the branch to a historical commit restores its snapshot and project profile.
+5. Remove installation access or delete the configured test branch. Verify the previous snapshot and check timestamp remain available. Restore access and retry. An expired grant requires authorization again.
+
+POST `/projects/{project}/github/sync` takes no repository or branch input. Sync authorization uses the existing state, PKCE and encrypted cache, bound to the session, user, project, connected source and connection generation. Initial connection grants cannot be used for sync. Disconnect and reconnect invalidate older grants, including for the same repository. A successful check can reuse its grant until its original deadline.
+
+The server resolves the current branch using the user token and stable repository ID. Equal SHAs skip archive download and indexing. Any different SHA, including a force push, uses the pinned archive import and the same resource limits. The project import lock serializes downloads. Changed commits wait for running indexing to finish. Publication locks the project and rechecks connection identity, prior SHA and grant. A failed download leaves the previous revision active. Indexing failure after publication is shown separately and retains the existing disconnect/reimport recovery. All checks are user-initiated.
 
 ## Manual verification
 

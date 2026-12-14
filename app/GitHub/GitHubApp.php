@@ -227,10 +227,10 @@ final class GitHubApp
         throw new RuntimeException('Branch limit exceeded.', 413);
     }
 
-    public function resolve(#[SensitiveParameter] string $token, string $owner, string $name, string $branch): string
+    public function resolve(#[SensitiveParameter] string $token, string $owner, string $name, string $branch, ?float $deadline = null): string
     {
         $path = '/repos/'.rawurlencode($owner).'/'.rawurlencode($name).'/branches/'.rawurlencode($branch);
-        $data = $this->request($path, $token);
+        $data = $this->request($path, $token, deadline: $deadline);
         $sha = $data['commit']['sha'] ?? null;
         if (($data['name'] ?? null) !== $branch || ! is_string($sha) || ! preg_match('/^[0-9a-f]{40}$/D', $sha)) {
             throw new RuntimeException('Invalid GitHub branch head.');

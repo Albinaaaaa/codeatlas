@@ -26,9 +26,10 @@ final class GitHubAuthorization
         return 'github:'.hash('sha256', $binding.':'.$suffix);
     }
 
-    public function start(Project $project): ?string
+    public function start(Project $project, bool $sync = false): ?string
     {
-        if (! $this->app->available() || $project->connectedSources()->exists()) {
+        $source = $sync ? $project->githubSource() : null;
+        if (! $this->app->available() || ($sync ? ! $source : $project->connectedSources()->exists())) {
             return null;
         }
 
@@ -37,6 +38,7 @@ final class GitHubAuthorization
         $this->cancel($project);
         Cache::put($this->key("pending:{$project->id}"), hash('sha256', $state), 600);
         $stored = Cache::put($this->key($state), Crypt::encryptString(json_encode([
+            'sync' => $source ? GitHubRepositorySource::binding($source) : null,
             'project' => $project->id, 'verifier' => $verifier,
         ], JSON_THROW_ON_ERROR)), 600);
 
@@ -59,7 +61,7 @@ final class GitHubAuthorization
 
         $context = json_decode(Crypt::decryptString($payload), true, flags: JSON_THROW_ON_ERROR);
         $project = Project::find($context['project']);
-        if (! $project || ! Gate::allows('update', $project) || $project->connectedSources()->exists()
+        if (! $project || ! Gate::allows('update', $project) || (isset($context['sync']) ? ! $this->matches($project, $context['sync']) : $project->connectedSources()->exists())
             || Cache::get($this->key("pending:{$project->id}")) !== hash('sha256', $state)) {
             return null;
         }
@@ -76,6 +78,7 @@ final class GitHubAuthorization
             }
         }
 
+        $result['sync'] = $context['sync'] ?? null;
         $stored = Cache::lock($this->key("lock:{$project->id}"), 5)->get(function () use ($project, $state, $result) {
             $pending = $this->key("pending:{$project->id}");
             if (Cache::get($pending) !== hash('sha256', $state)) {
@@ -93,7 +96,7 @@ final class GitHubAuthorization
         if (! $stored) {
             return null;
         }
-        $this->request->session()->flash('github_project', $project->id);
+        $this->request->session()->flash(isset($result['sync']) ? 'github_sync' : 'github_project', $project->id);
 
         return $project;
     }
@@ -144,7 +147,7 @@ final class GitHubAuthorization
     {
         $this->ensureNoSource($project);
         $context = $this->context($project);
-        if (! $this->app->available() || ! isset($context['token'])) {
+        if (! $this->app->available() || ! isset($context['token']) || isset($context['sync'])) {
             throw new RuntimeException('Authorization expired.', 410);
         }
         if (! in_array($installationId, array_column($context['installations'], 'id'), true)) {
@@ -221,16 +224,39 @@ final class GitHubAuthorization
         return $this->app->repositories($token, $installation, $repositoryId, $deadline);
     }
 
-    public function import(Project $project, string $id, GitHubArchive $archive, GitHubRepositorySource $source): void
+    private function matches(Project $project, string $binding): bool
+    {
+        $source = $project->githubSource();
+
+        return $source && GitHubRepositorySource::binding($source) === $binding && (string) $source->getAttribute('metadata')['app_id'] === (string) config('services.github.id');
+    }
+
+    /** @return array<string,string> */
+    public function import(Project $project, ?string $id, GitHubArchive $archive, GitHubRepositorySource $source): array
     {
         $lock = Cache::lock("github:import:{$project->id}", 90);
         if (! $lock->get()) {
             throw new RuntimeException('Import busy.', 409);
         }
         try {
-            $this->ensureNoSource($project);
             $context = $this->context($project);
-            $selection = $context['selection'] ?? null;
+            $sync = $id === null;
+            $binding = null;
+            if ($sync) {
+                $active = $project->githubSource();
+                if (! $active) {
+                    throw new RuntimeException('No GitHub source.', 409);
+                }
+                $binding = $context['sync'] ?? null;
+                if (! $binding || ! $this->matches($project, $binding) || ! isset($context['token'])) {
+                    throw new RuntimeException('Authorization required.', 410);
+                }
+                $selection = $active->getAttribute('metadata') + ['project_id' => $project->id];
+                $id = $context['version'];
+            } else {
+                $this->ensureNoSource($project);
+                $selection = isset($context['sync']) ? null : ($context['selection'] ?? null);
+            }
             if (! $this->app->available() || ! $selection || $selection['project_id'] !== $project->id || ! hash_equals($context['version'], $id)) {
                 throw new RuntimeException('Selection expired.', 410);
             }
@@ -248,17 +274,36 @@ final class GitHubAuthorization
 
                 return $current[0] ?? throw new RuntimeException('Access removed.', 404);
             };
-            $name = $repo()['full_name'];
-            $archive->stage($project, $context['token'], $name, $selection['sha'], $deadline, function ($tree, $manifest, $excluded) use ($project, $selection, $repo, $name, $verify, $source, $context) {
+            $fresh = $repo();
+            $name = $fresh['full_name'];
+            $previous = $selection['sha'];
+            if ($sync) {
+                $selection['previous_sha'] = $previous;
+                $selection['sha'] = $this->app->resolve($context['token'], $fresh['owner'], $fresh['name'], $selection['branch'], $deadline);
+                if ($selection['sha'] === $previous) {
+                    Cache::lock($this->key("lock:{$project->id}"), 60)->block(2, fn () => $source->checked($project, $binding, $previous, $fresh, $verify));
+
+                    return ['status' => 'up_to_date', 'sha' => $previous];
+                }
+                if ($project->indexRuns()->whereIn('status', ['pending', 'running'])->exists()) {
+                    throw new RuntimeException('Indexing in progress.', 409);
+                }
+            }
+            $created = false;
+            $archive->stage($project, $context['token'], $name, $selection['sha'], $deadline, function ($tree, $manifest, $excluded) use (&$created, $binding, $project, $selection, $repo, $name, $verify, $source, $context) {
                 $fresh = $repo();
                 if ($fresh['full_name'] !== $name) {
                     throw new RuntimeException('Repository moved during import.', 404);
                 }
-                Cache::lock($this->key("lock:{$project->id}"), 60)->block(2, function () use ($project, $selection, $fresh, $tree, $manifest, $excluded, $verify, $source, $context) {
-                    $source->publish($project, $fresh + $selection, $tree, $manifest, $excluded, $verify);
-                    Cache::forget($context['binding']);
+                Cache::lock($this->key("lock:{$project->id}"), 60)->block(2, function () use (&$created, $binding, $project, $selection, $fresh, $tree, $manifest, $excluded, $verify, $source, $context) {
+                    $created = $source->publish($project, $fresh + $selection, $tree, $manifest, $excluded, $verify, $binding);
+                    if ($binding === null) {
+                        Cache::forget($context['binding']);
+                    }
                 });
             });
+
+            return ['status' => $created ? 'updated' : 'reused', 'previous' => $previous, 'sha' => $selection['sha']];
         } catch (RuntimeException $e) {
             if ($e->getCode() === 401) {
                 Cache::lock($this->key("lock:{$project->id}"), 5)->block(2, function () use ($project, $id) {
@@ -274,11 +319,23 @@ final class GitHubAuthorization
         }
     }
 
+    public function syncResume(Project $project): ?string
+    {
+        if ($this->request->session()->get('github_sync') !== $project->id) {
+            return null;
+        }
+
+        return $this->context($project)['error'] ?? 'ready';
+    }
+
     /** @return array<string,mixed> */
     public function picker(Project $project): array
     {
         $available = ! $project->getAttribute('connected_sources_exists') && $this->app->available();
         $context = $available ? $this->context($project) : null;
+        if (isset($context['sync'])) {
+            $context = null;
+        }
         if (isset($context['selection'])) {
             $context['selection']['selection_id'] = $context['version'];
         }

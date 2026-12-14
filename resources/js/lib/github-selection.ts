@@ -33,3 +33,20 @@ export function importErrorKey(code: string) {
             return null;
     }
 }
+
+export function syncError(code: string) {
+    switch (code) {
+        case '410':
+        case '419':
+            return 'expired';
+        case '404':
+            return 'missing';
+        case '429':
+        case '403':
+            return 'limited';
+        case '409':
+            return 'sync_conflict';
+        default:
+            return importErrorKey(code) ?? 'api_error';
+    }
+}

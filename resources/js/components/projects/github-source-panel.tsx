@@ -1,13 +1,16 @@
 import { router } from '@inertiajs/react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { useTranslations } from '@/hooks/use-translations';
-import { request } from '@/lib/folder-import';
+import { ImportError, request } from '@/lib/folder-import';
+import { syncError } from '@/lib/github-selection';
 import type { Repository } from '@/lib/github-selection';
 import type { RepositoryScanStatus } from '@/types/local-project-source';
 
 export type GitHubSource = Pick<Repository, 'full_name' | 'visibility'> & {
     type: 'github_repository';
+    checked_at: string | null;
+    sync_resume: string | null;
     branch: string;
     sha: string;
     status: RepositoryScanStatus;
@@ -38,6 +41,74 @@ export default function GitHubSourcePanel({
         return () => window.clearTimeout(timer);
     }, [indexing, source]);
 
+    const [notice, setNotice] = useState(
+        source.sync_resume === 'ready' ? '' : (source.sync_resume ?? ''),
+    );
+    const [commits, setCommits] = useState('');
+    const working = useRef(false);
+    const synchronize = useCallback(
+        async (authorize: boolean) => {
+            if (working.current) {
+                return;
+            }
+
+            working.current = true;
+            setBusy(true);
+            setNotice('checking');
+            setCommits('');
+
+            try {
+                const result = (await request(base + '/sync', 'POST')) as {
+                    status: string;
+                    previous?: string;
+                    sha: string;
+                };
+                setNotice(result.status);
+
+                if (result.previous) {
+                    setCommits(
+                        result.previous.slice(0, 12) +
+                            ' → ' +
+                            result.sha.slice(0, 12),
+                    );
+                }
+
+                router.reload();
+            } catch (e) {
+                const key = syncError(e instanceof ImportError ? e.code : '');
+
+                if (key === 'expired' && authorize) {
+                    setNotice('authorizing');
+                    router.post(
+                        base + '/sync/authorize',
+                        {},
+                        {
+                            onFinish: () => {
+                                working.current = false;
+                                setBusy(false);
+                            },
+                        },
+                    );
+
+                    return;
+                }
+
+                setNotice(key);
+            }
+
+            working.current = false;
+            setBusy(false);
+        },
+        [base],
+    );
+    const resumed = useRef(false);
+    useEffect(() => {
+        if (source.sync_resume === 'ready' && !resumed.current) {
+            resumed.current = true;
+            void synchronize(false);
+        }
+    }, [source.sync_resume, synchronize]);
+
     async function disconnect() {
         setBusy(true);
         setFailed(false);
@@ -67,6 +138,25 @@ export default function GitHubSourcePanel({
             <p role="status">
                 {message(indexing ? 'indexing' : 'index_' + source.status)}
             </p>
+            {source.checked_at && (
+                <p>
+                    {message('checked')}{' '}
+                    <time dateTime={source.checked_at}>
+                        {new Date(source.checked_at).toLocaleString()}
+                    </time>
+                </p>
+            )}
+            {notice && (
+                <p role="status">
+                    {message(notice)} {commits}
+                </p>
+            )}
+            <Button
+                disabled={busy || indexing}
+                onClick={() => void synchronize(true)}
+            >
+                {message('sync')}
+            </Button>
             {failed && <p role="alert">{message('disconnect_error')}</p>}
             <Button
                 variant="outline"

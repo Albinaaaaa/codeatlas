@@ -97,7 +97,7 @@ class ProjectController extends Controller
         if ($remote !== null) {
             $info = $remote->getAttribute('metadata');
             $latestRun = $project->indexRuns()->with(['revision', 'steps'])->findOrFail($info['run_id']);
-            $connected = ['type' => $remote->type, 'id' => $remote->id, 'status' => $latestRun->status]
+            $connected = ['type' => $remote->type, 'id' => $remote->id, 'status' => $latestRun->status, 'sync_resume' => $github->syncResume($project), 'checked_at' => $info['checked_at'] ?? null]
                 + array_intersect_key($info, array_flip(['full_name', 'visibility', 'branch', 'sha', 'accepted', 'excluded', 'run_id', 'revision_id']));
         }
         $revision = $latestRun->revision ?? ($source === null ? $project->revisions()->latest('id')->first() : null);

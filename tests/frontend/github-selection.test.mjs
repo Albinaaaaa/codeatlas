@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    syncError,
     importErrorKey,
     defaultBranch,
     searchRepositories,
@@ -33,4 +34,11 @@ test('import errors distinguish archive failures and preserve shared authorizati
     assert.equal(importErrorKey('504'), 'timeout');
     assert.equal(importErrorKey('409'), 'busy');
     assert.equal(importErrorKey('410'), null);
+});
+
+test('sync distinguishes expired authorization, missing access and overlapping operations', () => {
+    assert.equal(syncError('410'), 'expired');
+    assert.equal(syncError('404'), 'missing');
+    assert.equal(syncError('409'), 'sync_conflict');
+    assert.equal(syncError('413'), 'import_limit');
 });

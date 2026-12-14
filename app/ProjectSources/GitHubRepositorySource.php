@@ -8,6 +8,7 @@ use App\Enums\ProjectSourceType;
 use App\Jobs\IndexProjectRevisionStageJob;
 use App\Models\IndexRun;
 use App\Models\Project;
+use App\Models\ProjectSource;
 use App\RepositoryScanning\RepositorySnapshotMaterializer;
 use Closure;
 use Illuminate\Support\Facades\DB;
@@ -20,23 +21,53 @@ final class GitHubRepositorySource
 {
     public function __construct(private RepositorySnapshotMaterializer $materializer, private ScanProjectRepository $scanner, private GenerateProjectProfile $profile) {}
 
+    public static function binding(ProjectSource $source): string
+    {
+        $info = $source->getAttribute('metadata');
+
+        return hash('sha256', json_encode([$source->id, $source->external_id, $info['app_id'], $info['installation_id'], $info['branch'], $info['generation'] ?? $info['imported_at']], JSON_THROW_ON_ERROR));
+    }
+
+    /** @param array<string,mixed> $repo */
+    public function checked(Project $project, string $binding, string $sha, array $repo, Closure $verify): void
+    {
+        DB::transaction(function () use ($project, $binding, $sha, $repo, $verify) {
+            $locked = Project::query()->lockForUpdate()->findOrFail($project->id);
+            Gate::authorize('update', $locked);
+            $source = $this->current($locked, $binding, $sha);
+            $info = $source->getAttribute('metadata');
+            $source->update(['metadata' => array_intersect_key($repo, array_flip(['name', 'owner', 'full_name', 'visibility'])) + ['checked_at' => now()->toIso8601String()] + $info]);
+            $verify();
+        });
+    }
+
+    public function current(Project $project, string $binding, string $sha): ProjectSource
+    {
+        $source = $project->githubSource();
+        if (! $source || self::binding($source) !== $binding || $source->getAttribute('metadata')['sha'] !== $sha) {
+            throw new RuntimeException('Source changed.', 409);
+        }
+
+        return $source;
+    }
+
     /**
      * @param  array<string,mixed>  $selection
      * @param  list<array{path:string,hash:string,size:int}>  $manifest
      */
-    public function publish(Project $project, array $selection, string $tree, array $manifest, int $excluded, Closure $verify): void
+    public function publish(Project $project, array $selection, string $tree, array $manifest, int $excluded, Closure $verify, ?string $binding = null): bool
     {
-        DB::transaction(function () use ($project, $selection, $tree, $manifest, $excluded, $verify) {
+        return DB::transaction(function () use ($binding, $project, $selection, $tree, $manifest, $excluded, $verify) {
             if (DB::getDriverName() === 'pgsql') {
                 DB::statement("SET LOCAL lock_timeout = '3s'");
             }
             $locked = Project::query()->lockForUpdate()->findOrFail($project->id);
             Gate::authorize('update', $locked);
-            if ($locked->connectedSources()->exists()) {
+            if ($binding === null && $locked->connectedSources()->exists()) {
                 throw new RuntimeException('Source conflict.', 409);
             }
             $verify();
-            $source = $locked->sources()->firstOrCreate([
+            $source = $binding !== null ? $this->current($locked, $binding, $selection['previous_sha']) : $locked->sources()->firstOrCreate([
                 'type' => ProjectSourceType::GitHubRepository->value,
                 'external_id' => (string) $selection['repository_id'],
             ], ['name' => 'GitHub #'.$selection['repository_id']]);
@@ -61,7 +92,10 @@ final class GitHubRepositorySource
                 $run = $this->scanner->createIndexRun($locked, $snapshot);
                 DB::afterCommit(fn () => $this->enqueue($run));
             }
+            $previous = $source->getAttribute('metadata');
             $source->update(['metadata' => $provenance + [
+                'generation' => $binding === null ? bin2hex(random_bytes(16)) : ($previous['generation'] ?? $previous['imported_at']),
+                'checked_at' => $binding === null ? null : now()->toIso8601String(),
                 'active' => true, 'revision_id' => $revision->id, 'run_id' => $run->id,
                 'accepted' => count($manifest), 'excluded' => $excluded,
             ]]);
@@ -70,6 +104,8 @@ final class GitHubRepositorySource
                 $this->profile->handle($revision);
             }
             $verify();
+
+            return $snapshot->revisionCreated;
         });
     }
 

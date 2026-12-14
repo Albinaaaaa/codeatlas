@@ -17,9 +17,9 @@ use Throwable;
 
 class GitHubAuthorizationController extends Controller
 {
-    public function start(Project $project, GitHubAuthorization $authorization): Response
+    public function start(Request $request, Project $project, GitHubAuthorization $authorization): Response
     {
-        $url = $authorization->start($project);
+        $url = $authorization->start($project, $request->routeIs('projects.github.sync.authorize'));
 
         return $url === null
             ? to_route('projects.show', $project)->with('github_project', $project->id)
@@ -67,12 +67,16 @@ class GitHubAuthorizationController extends Controller
 
     public function import(Request $request, Project $project, GitHubAuthorization $authorization, GitHubArchive $archive, GitHubRepositorySource $source): Response
     {
+        $sync = $request->routeIs('projects.github.sync');
         $id = $request->input('selection_id');
-        if (array_keys($request->all()) !== ['selection_id'] || ! is_string($id) || ! preg_match('/^[a-f0-9]{32}$/D', $id)) {
+        if ($sync ? $request->all() !== [] : (array_keys($request->all()) !== ['selection_id'] || ! is_string($id) || ! preg_match('/^[a-f0-9]{32}$/D', $id))) {
             return response()->json(['error' => 'invalid'], 422);
         }
         try {
-            $authorization->import($project, $id, $archive, $source);
+            $result = $authorization->import($project, $id, $archive, $source);
+            if ($sync) {
+                return response()->json($result)->header('Cache-Control', 'no-store');
+            }
 
             return response()->noContent();
         } catch (Throwable $e) {
