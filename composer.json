@@ -66,6 +66,7 @@
             "npm run lint:check",
             "npm run test:uploads",
             "npm run test:github",
+            "npm run test:revisions",
             "npm run format:check",
             "npm run types:check",
             "@test"

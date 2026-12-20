@@ -21,7 +21,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class RepositoryQuestionController extends Controller
 {
-    public function index(Project $project, RecoverStaleQuestions $recovery): JsonResponse
+    public function index(Project $project, RecoverStaleQuestions $recovery, ?ProjectRevision $revision = null): JsonResponse
     {
         $this->authorizeProject($project);
         $user = request()->user();
@@ -30,16 +30,18 @@ class RepositoryQuestionController extends Controller
 
         $active = $project->pinnedRevisionId() ?? $project->activeIndexRun()?->project_revision_id;
         $revisions = ProjectRevision::query()->where('project_id', $project->id)
+            ->when($revision, fn ($query) => $query->whereKey($revision->id))
             ->whereHas('indexRuns', fn ($query) => $query->where('project_id', $project->id)->where('status', 'completed'))
             ->when($active, fn ($query) => $query->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$active]))
-            ->latest('id')->get()->filter(fn (ProjectRevision $revision): bool => $this->fingerprint($revision) !== null)
+            ->latest('id')->get()->filter(fn (ProjectRevision $revision): bool => $revision->snapshotFingerprint() !== null)
             ->map(fn (ProjectRevision $revision): array => [
                 'id' => $revision->id,
                 'identifier' => $revision->identifier,
-                'fingerprint' => $this->fingerprint($revision),
+                'fingerprint' => $revision->snapshotFingerprint(),
             ])->values();
 
         $questions = RepositoryQuestion::query()->with('revision')->where('user_id', $user->id)->where('project_id', $project->id)
+            ->when($revision, fn ($query) => $query->where('project_revision_id', $revision->id))
             ->latest('id')->limit(50)->get()->map(fn (RepositoryQuestion $question): array => [
                 'id' => $question->public_id,
                 'question' => $question->question,
@@ -54,11 +56,15 @@ class RepositoryQuestionController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
-    public function store(StoreQuestionRequest $request, Project $project): JsonResponse
+    public function store(StoreQuestionRequest $request, Project $project, ?ProjectRevision $revision = null): JsonResponse
     {
         $this->authorizeProject($project);
         $user = $request->user();
         assert($user instanceof User);
+        if ($revision !== null) {
+            abort_unless($request->integer('revision_id') === $revision->id, 404);
+            abort_unless($revision->latestIndexRun?->status === 'completed', 422, __('ui.projects.revisions.ask_unavailable'));
+        }
         $key = (string) $request->validated('idempotency_key');
         $requestHash = hash_hmac('sha256', json_encode([
             'revision_id' => $request->integer('revision_id'),
@@ -77,7 +83,7 @@ class RepositoryQuestionController extends Controller
 
         $revision = ProjectRevision::query()->where('project_id', $project->id)
             ->whereKey($request->integer('revision_id'))->whereHas('indexRuns', fn ($query) => $query->where('project_id', $project->id)->where('status', 'completed'))->firstOrFail();
-        $fingerprint = $this->fingerprint($revision);
+        $fingerprint = $revision->snapshotFingerprint();
         abort_if($fingerprint === null, Response::HTTP_UNPROCESSABLE_ENTITY, 'The selected revision has no verified immutable snapshot.');
         $metadata = json_decode((string) $revision->getRawOriginal('metadata'), true);
         $snapshot = is_array($metadata) ? ($metadata['snapshot'] ?? []) : [];
@@ -120,6 +126,14 @@ class RepositoryQuestionController extends Controller
 
         return response()->json($this->summary($question), Response::HTTP_ACCEPTED)
             ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function historicalQuestion(Project $project, ProjectRevision $revision, RepositoryQuestion $question, RecoverStaleQuestions $recovery): JsonResponse
+    {
+        Gate::authorize('view', $project);
+        abort_unless((int) $question->project_revision_id === (int) $revision->id, 404);
+
+        return $this->show($project, $question, $recovery);
     }
 
     public function show(Project $project, RepositoryQuestion $question, RecoverStaleQuestions $recovery): JsonResponse
@@ -166,20 +180,6 @@ class RepositoryQuestionController extends Controller
             'started_at' => $this->timestamp($question, 'started_at'),
             'completed_at' => $this->timestamp($question, 'completed_at'),
         ];
-    }
-
-    private function fingerprint(ProjectRevision $revision): ?string
-    {
-        $metadata = json_decode((string) $revision->getRawOriginal('metadata'), true);
-        $snapshot = is_array($metadata) ? ($metadata['snapshot'] ?? null) : null;
-        $fingerprint = is_array($snapshot) ? ($snapshot['fingerprint'] ?? null) : null;
-
-        return is_string($fingerprint) && preg_match('/\A[a-f0-9]{64}\z/', $fingerprint)
-            && $revision->identifier === 'snapshot:sha256:'.$fingerprint
-            && ($snapshot['disk'] ?? null) === 'repository_snapshots'
-            && ($snapshot['path'] ?? null) === 'projects/'.$revision->project_id.'/revisions/'.$revision->id
-            ? $fingerprint
-            : null;
     }
 
     private function authorizeProject(Project $project): void

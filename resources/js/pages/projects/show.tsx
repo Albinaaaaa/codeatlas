@@ -23,17 +23,28 @@ import type {
     ProjectSourceEndpoints,
 } from '@/types/local-project-source';
 
+type ViewedRevision = {
+    id: number;
+    identifier: string;
+    active: boolean;
+    analysis_available: boolean;
+    snapshot_available: boolean;
+    ask_url: string | null;
+};
+
 type Props = {
+    viewedRevision?: ViewedRevision;
+
     indexingRetry?: IndexingRetry | null;
     project: ProjectSummary & {
         source:
             LocalProjectSourceSummary | UploadedSource | GitHubSource | null;
     };
-    uploadOptions: Options;
-    github: GitHubOptions;
-    sourceEndpoints: ProjectSourceEndpoints | null;
-    localSourceEnabled: boolean;
-    localSourceConfigured: boolean;
+    uploadOptions?: Options;
+    github?: GitHubOptions;
+    sourceEndpoints?: ProjectSourceEndpoints | null;
+    localSourceEnabled?: boolean;
+    localSourceConfigured?: boolean;
     routes: LaravelRouteSummary[];
     models: LaravelModelSummary[];
     database: {
@@ -118,6 +129,7 @@ function formatDate(date: string, locale: Locale): string {
 
 export default function ProjectsShow({
     project,
+    viewedRevision,
     uploadOptions,
     indexingRetry,
     github,
@@ -130,6 +142,66 @@ export default function ProjectsShow({
     overview,
 }: Props) {
     const { locale, t } = useTranslations();
+    const currentUrl = show(project.id).url;
+    const historyUrl = currentUrl + '/revisions';
+    const heading = viewedRevision && (
+        <section className="space-y-2 rounded-lg border bg-muted/30 p-4 text-sm">
+            <p className="font-medium">
+                {t(
+                    viewedRevision.active
+                        ? 'projects.revisions.viewing_active'
+                        : 'projects.revisions.viewing_historical',
+                )}
+            </p>
+            <p className="font-mono break-all">
+                #{viewedRevision.id} · {viewedRevision.identifier}
+            </p>
+            {overview.revision?.commit_hash && (
+                <p className="font-mono text-xs break-all">
+                    {overview.revision.branch} · {overview.revision.commit_hash}
+                </p>
+            )}
+            {!viewedRevision.analysis_available && (
+                <p>{t('projects.revisions.analysis_unavailable')}</p>
+            )}
+            {viewedRevision.analysis_available &&
+                !viewedRevision.snapshot_available && (
+                    <p>{t('projects.revisions.snapshot_unavailable')}</p>
+                )}
+            {viewedRevision.snapshot_available && !viewedRevision.ask_url && (
+                <p>{t('projects.revisions.ask_unavailable')}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+                <Button variant="outline" asChild>
+                    <Link href={currentUrl}>
+                        {t('projects.revisions.return_current')}
+                    </Link>
+                </Button>
+                <Button variant="outline" asChild>
+                    <Link href={historyUrl}>
+                        {t('projects.revisions.title')}
+                    </Link>
+                </Button>
+                {viewedRevision.ask_url && (
+                    <Button variant="outline" asChild>
+                        <Link href={viewedRevision.ask_url}>
+                            {t('ask.title')}
+                        </Link>
+                    </Button>
+                )}
+            </div>
+        </section>
+    );
+
+    if (viewedRevision && !viewedRevision.analysis_available) {
+        return (
+            <main className="space-y-4 p-4 md:p-6">
+                <Head title={project.name} />
+                <h1 className="text-2xl font-semibold">{project.name}</h1>
+                {heading}
+            </main>
+        );
+    }
 
     return (
         <>
@@ -167,29 +239,38 @@ export default function ProjectsShow({
                         </time>
                     </div>
 
-                    <div className="flex shrink-0 flex-wrap gap-2">
-                        <Button variant="outline" asChild>
-                            <Link href={show(project.id).url + '/ask'}>
-                                {t('ask.title')}
-                            </Link>
-                        </Button>
-                        <Button variant="outline" asChild>
-                            <Link
-                                href={
-                                    show(project.id).url + '/research/datasets'
-                                }
-                            >
-                                {t('research.title')}
-                            </Link>
-                        </Button>
-                        <Button variant="outline" asChild>
-                            <Link href={index()}>
-                                {t('projects.show.back')}
-                            </Link>
-                        </Button>
-                    </div>
+                    {!viewedRevision && (
+                        <div className="flex shrink-0 flex-wrap gap-2">
+                            <Button variant="outline" asChild>
+                                <Link href={historyUrl}>
+                                    {t('projects.revisions.title')}
+                                </Link>
+                            </Button>
+                            <Button variant="outline" asChild>
+                                <Link href={currentUrl + '/ask'}>
+                                    {t('ask.title')}
+                                </Link>
+                            </Button>
+                            <Button variant="outline" asChild>
+                                <Link
+                                    href={
+                                        show(project.id).url +
+                                        '/research/datasets'
+                                    }
+                                >
+                                    {t('research.title')}
+                                </Link>
+                            </Button>
+                            <Button variant="outline" asChild>
+                                <Link href={index()}>
+                                    {t('projects.show.back')}
+                                </Link>
+                            </Button>
+                        </div>
+                    )}
                 </div>
 
+                {heading}
                 <Card>
                     <CardContent className="min-w-0 space-y-4 pt-6">
                         <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
@@ -263,6 +344,13 @@ export default function ProjectsShow({
                                         </div>
                                     </div>
                                 </div>
+                                {viewedRevision && !overview.profile && (
+                                    <p className="text-sm text-muted-foreground">
+                                        {t(
+                                            'projects.revisions.profile_unavailable',
+                                        )}
+                                    </p>
+                                )}
                                 {overview.profile?.summary && (
                                     <div className="min-w-0 rounded-md border p-3">
                                         <h3 className="font-medium">
@@ -309,6 +397,13 @@ export default function ProjectsShow({
                                             'projects.analysis.technologies_description',
                                         )}
                                     </p>
+                                    {viewedRevision && !overview.profile && (
+                                        <p className="text-sm text-muted-foreground">
+                                            {t(
+                                                'projects.revisions.technologies_unavailable',
+                                            )}
+                                        </p>
+                                    )}
                                     <div className="flex flex-wrap gap-3">
                                         {overview.technologies.map(
                                             (technology) => (
@@ -417,6 +512,7 @@ export default function ProjectsShow({
                 {project.source &&
                     localSourceEnabled &&
                     sourceEndpoints &&
+                    localSourceConfigured !== undefined &&
                     project.source.type === 'local_directory' && (
                         <LocalSourcePanel
                             configured={localSourceConfigured}
@@ -424,36 +520,40 @@ export default function ProjectsShow({
                             source={project.source}
                         />
                     )}
-                {project.source?.type === 'github_repository' && (
+                {github && project.source?.type === 'github_repository' && (
                     <GitHubSourcePanel
                         source={project.source}
                         base={github.base}
                     />
                 )}
-                {project.source?.type === 'uploaded_directory' && (
-                    <FolderImportPanel
-                        key={project.id}
-                        projectId={project.id}
-                        options={uploadOptions}
-                        source={
-                            project.source?.type === 'uploaded_directory'
-                                ? project.source
-                                : null
-                        }
-                    />
-                )}
+                {uploadOptions &&
+                    project.source?.type === 'uploaded_directory' && (
+                        <FolderImportPanel
+                            key={project.id}
+                            projectId={project.id}
+                            options={uploadOptions}
+                            source={
+                                project.source?.type === 'uploaded_directory'
+                                    ? project.source
+                                    : null
+                            }
+                        />
+                    )}
                 {project.source && indexingRetry && (
                     <RetryIndexing retry={indexingRetry} />
                 )}
-                {!project.source && (
-                    <SourcePicker
-                        github={github}
-                        projectId={project.id}
-                        options={uploadOptions}
-                        endpoints={sourceEndpoints}
-                        configured={localSourceConfigured}
-                    />
-                )}
+                {!viewedRevision &&
+                    !project.source &&
+                    github &&
+                    uploadOptions && (
+                        <SourcePicker
+                            github={github}
+                            projectId={project.id}
+                            options={uploadOptions}
+                            endpoints={sourceEndpoints ?? null}
+                            configured={!!localSourceConfigured}
+                        />
+                    )}
 
                 <ModelsPanel models={models} />
 

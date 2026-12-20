@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Actions\Projects\CreateProject;
+use App\Actions\Projects\DescribeProjectRevision;
 use App\Actions\Projects\GitHubAuthorization;
 use App\Http\Requests\StoreProjectRequest;
 use App\Models\IndexRun;
@@ -13,9 +14,9 @@ use App\Models\User;
 use App\ProjectSources\LocalDirectorySource;
 use App\ProjectSources\UploadManifest;
 use App\RepositoryScanning\RepositoryFilePolicy;
+use Carbon\CarbonInterface;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
@@ -66,10 +67,16 @@ class ProjectController extends Controller
         Project $project,
         LocalDirectorySource $localDirectory,
         GitHubAuthorization $github,
+        DescribeProjectRevision $describe,
+        ?ProjectRevision $revision = null,
     ): Response {
         Gate::authorize('view', $project);
 
         $project->loadExists('connectedSources');
+        if ($revision !== null) {
+            return $this->historical($project, $revision, $describe);
+        }
+
         $localSourceEnabled = $localDirectory->isEnabled();
         $source = $localSourceEnabled
             ? $localDirectory->findFor($project)
@@ -143,19 +150,60 @@ class ProjectController extends Controller
                 : null,
             'localSourceEnabled' => $localSourceEnabled,
             'localSourceConfigured' => $localDirectory->isConfigured(),
+            ...$this->analysis($project, $revision, $connected),
+        ]);
+    }
+
+    private function historical(Project $project, ProjectRevision $revision, DescribeProjectRevision $describe): Response
+    {
+        $revision->load(['source', 'latestIndexRun', 'lastSuccessfulIndexRun']);
+        $analyzed = $revision->lastSuccessfulIndexRun !== null;
+        $snapshot = $analyzed && $describe->hasSnapshot($revision);
+        $active = $project->pinnedRevisionId() ?? $project->activeIndexRun()?->project_revision_id;
+        $github = $project->githubSource()?->getAttribute('metadata') ?? [];
+        $currentCommit = ($github['revision_id'] ?? null) === $revision->id;
+        $commit = $describe->provenance($revision)[0] ?? null;
+        $source = [
+            'full_name' => $currentCommit ? $github['full_name'] : ($commit['repository'] ?? $describe->sourceName($revision)),
+            'branch' => $currentCommit ? $github['branch'] : ($commit['branch'] ?? $revision->branch),
+            'sha' => $currentCommit ? $github['sha'] : ($commit['sha'] ?? $revision->commit_hash),
+        ];
+
+        return Inertia::render('projects/show', [
+            'project' => $this->projectData($project) + ['source' => null],
+            'viewedRevision' => [
+                'id' => $revision->id,
+                'identifier' => $revision->identifier,
+                'active' => $active === $revision->id,
+                'analysis_available' => $analyzed,
+                'snapshot_available' => $snapshot,
+                'ask_url' => $snapshot && $revision->latestIndexRun?->status === 'completed'
+                    ? route('projects.revisions.ask', [$project, $revision])
+                    : null,
+            ],
+            ...$this->analysis($project, $analyzed ? $revision : null, $source, historical: true),
+        ]);
+    }
+
+    /** @param array<string,mixed>|null $source
+     * @return array<string,mixed>
+     */
+    private function analysis(Project $project, ?ProjectRevision $revision, ?array $source, bool $historical = false): array
+    {
+        return [
             'routes' => fn () => $this->routesFor($project, $revision?->id),
             'models' => fn () => $this->modelsFor($project, $revision?->id),
             'asyncStructure' => [],
             'database' => fn () => $this->databaseFor($project, $revision?->id),
-            'overview' => fn () => $this->overviewFor($project, $revision, $connected),
-        ]);
+            'overview' => fn () => $this->overviewFor($project, $revision, $source, $historical),
+        ];
     }
 
     /**
      * @param  array<string,mixed>|null  $github
      * @return array<string, mixed>
      */
-    private function overviewFor(Project $project, ?ProjectRevision $revision, ?array $github): array
+    private function overviewFor(Project $project, ?ProjectRevision $revision, ?array $github, bool $historical = false): array
     {
         if ($revision === null) {
             return [
@@ -167,7 +215,7 @@ class ProjectController extends Controller
         $projectId = (int) $project->id;
         $revisionId = (int) $revision->id;
         $scope = static fn ($query) => $query->where('project_id', $projectId)->where('project_revision_id', $revisionId);
-        $run = $project->indexRuns()->where('project_revision_id', $revisionId)->latest('id')->first();
+        $run = $historical ? $revision->lastSuccessfulIndexRun : $project->indexRuns()->where('project_revision_id', $revisionId)->latest('id')->first();
         $statistics = [
             'files' => DB::table('code_files')->where($scope)->count(),
             'php_symbols' => DB::table('code_symbols')->where($scope)->count(),
@@ -197,8 +245,8 @@ class ProjectController extends Controller
         $metadata = $revision->getAttribute('metadata');
 
         return [
-            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => $github['full_name'] ?? (is_array($metadata) ? ($metadata['source_directory'] ?? $metadata['upload']['folder'] ?? null) : null), 'branch' => $github['branch'] ?? $revision->branch, 'commit_hash' => $github['sha'] ?? $revision->commit_hash, 'message' => $revision->message],
-            'last_analysis' => $run === null ? null : ['status' => $run->status, 'started_at' => $startedAt instanceof Carbon ? $startedAt->toISOString() : null, 'completed_at' => $completedAt instanceof Carbon ? $completedAt->toISOString() : null, 'failure_reason' => $run->failure_reason],
+            'revision' => ['id' => $revisionId, 'identifier' => (string) $revision->identifier, 'source_directory' => $github['full_name'] ?? (! $historical && is_array($metadata) ? ($metadata['source_directory'] ?? $metadata['upload']['folder'] ?? null) : null), 'branch' => $github['branch'] ?? $revision->branch, 'commit_hash' => $github['sha'] ?? $revision->commit_hash, 'message' => $historical ? null : $revision->message],
+            'last_analysis' => $run === null ? null : ['status' => $run->status, 'started_at' => $startedAt instanceof CarbonInterface ? $startedAt->toISOString() : null, 'completed_at' => $completedAt instanceof CarbonInterface ? $completedAt->toISOString() : null, 'failure_reason' => $historical ? null : $run->failure_reason],
             'profile' => $project->profile()->where('metadata->project_revision_id', $revisionId)->first()?->only(['summary', 'architecture', 'primary_language', 'framework', 'framework_version']),
             'technologies' => $project->technologies()->where('metadata->project_revision_id', $revisionId)->orderBy('category')->orderBy('name')->get(['name', 'category', 'version', 'confidence'])->map(fn ($technology): array => $technology->toArray())->all(),
             'statistics' => $statistics,
@@ -253,7 +301,7 @@ class ProjectController extends Controller
             'revision' => $run->revision->identifier,
             'files_count' => (int) ($statistics['files_discovered'] ?? 0),
             'issues_count' => (int) ($statistics['issues_count'] ?? 0),
-            'completed_at' => $completedAt instanceof Carbon
+            'completed_at' => $completedAt instanceof CarbonInterface
                 ? $completedAt->toISOString()
                 : null,
             'failure_reason' => $run->failure_reason,

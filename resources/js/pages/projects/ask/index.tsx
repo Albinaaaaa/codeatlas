@@ -46,6 +46,12 @@ type Detail = HistoryQuestion & {
 };
 type Props = {
     project: ResearchProject;
+    viewedRevision?: {
+        id: number;
+        identifier: string;
+        analysis_url: string;
+        ask_available: boolean;
+    } | null;
     configuration: {
         models: string[];
         methods: string[];
@@ -80,11 +86,18 @@ function detailUrl(template: string, id: string): string {
     return template.replace('__QUESTION__', encodeURIComponent(id));
 }
 
-export default function AskIndex({ project, configuration, endpoints }: Props) {
+export default function AskIndex({
+    project,
+    configuration,
+    endpoints,
+    viewedRevision,
+}: Props) {
     const { t } = useTranslations();
     const [revisions, setRevisions] = useState<Revision[]>([]);
     const [history, setHistory] = useState<HistoryQuestion[]>([]);
-    const [revisionId, setRevisionId] = useState('');
+    const [revisionId, setRevisionId] = useState(
+        viewedRevision ? String(viewedRevision.id) : '',
+    );
     const [model, setModel] = useState(configuration.models[0] ?? '');
     const [method, setMethod] = useState(
         configuration.default_retrieval_method,
@@ -123,9 +136,10 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                 if (!signal?.aborted) {
                     setRevisions(data.revisions);
                     setHistory(data.questions);
-                    setRevisionId(
-                        (current) =>
-                            current || String(data.revisions[0]?.id ?? ''),
+                    setRevisionId((current) =>
+                        viewedRevision
+                            ? String(viewedRevision.id)
+                            : current || String(data.revisions[0]?.id ?? ''),
                     );
                     const requestedId = new URLSearchParams(
                         window.location.search,
@@ -137,7 +151,7 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                         (item) => item.identifier === restored?.revision,
                     );
 
-                    if (restoredRevision) {
+                    if (!viewedRevision && restoredRevision) {
                         setRevisionId(String(restoredRevision.id));
                     }
                 }
@@ -153,7 +167,7 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                 }
             }
         },
-        [endpoints.history, t],
+        [endpoints.history, t, viewedRevision],
     );
 
     const loadDetail = useCallback(
@@ -284,7 +298,7 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
     };
 
     const submit = async (retry = false) => {
-        if (submitting) {
+        if (submitting || viewedRevision?.ask_available === false) {
             return;
         }
 
@@ -427,11 +441,23 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                         </p>
                     </div>
                     <Button variant="outline" asChild>
-                        <Link href={`/projects/${project.id}`}>
+                        <Link
+                            href={
+                                viewedRevision?.analysis_url ??
+                                `/projects/${project.id}`
+                            }
+                        >
                             {t('ask.back_to_project')}
                         </Link>
                     </Button>
                 </header>
+                {viewedRevision && (
+                    <p className="rounded-md border p-3 text-sm break-all">
+                        {t('projects.revisions.ask_context')} #
+                        {viewedRevision.id} ·{' '}
+                        <code>{viewedRevision.identifier}</code>
+                    </p>
+                )}
                 {error && (
                     <div
                         role="alert"
@@ -447,7 +473,14 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                                 <CardTitle>{t('ask.new_question')}</CardTitle>
                             </CardHeader>
                             <CardContent className="space-y-4">
-                                {revisions.length === 0 && !loadingHistory ? (
+                                {viewedRevision?.ask_available === false ? (
+                                    <p>
+                                        {t(
+                                            'projects.revisions.ask_unavailable',
+                                        )}
+                                    </p>
+                                ) : revisions.length === 0 &&
+                                  !loadingHistory ? (
                                     <div className="space-y-3 rounded-md border p-4 text-sm">
                                         <p>{t('ask.no_revisions')}</p>
                                         <Button variant="outline" asChild>
@@ -481,7 +514,9 @@ export default function AskIndex({ project, configuration, endpoints }: Props) {
                                                     );
                                                 }}
                                                 disabled={
-                                                    submitting || retryAvailable
+                                                    !!viewedRevision ||
+                                                    submitting ||
+                                                    retryAvailable
                                                 }
                                             >
                                                 <option value="">

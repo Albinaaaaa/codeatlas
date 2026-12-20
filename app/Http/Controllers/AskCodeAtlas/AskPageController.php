@@ -2,8 +2,10 @@
 
 namespace App\Http\Controllers\AskCodeAtlas;
 
+use App\Actions\Projects\DescribeProjectRevision;
 use App\Http\Controllers\Controller;
 use App\Models\Project;
+use App\Models\ProjectRevision;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -11,7 +13,7 @@ use LogicException;
 
 class AskPageController extends Controller
 {
-    public function __invoke(Project $project): Response
+    public function __invoke(Project $project, DescribeProjectRevision $describe, ?ProjectRevision $revision = null): Response
     {
         Gate::authorize('view', $project);
 
@@ -23,15 +25,21 @@ class AskPageController extends Controller
 
         return Inertia::render('projects/ask/index', [
             'project' => $project->only(['id', 'name']),
+            'viewedRevision' => $revision ? [
+                'id' => $revision->id,
+                'identifier' => $revision->identifier,
+                'analysis_url' => route('projects.revisions.show', [$project, $revision]),
+                'ask_available' => $revision->latestIndexRun?->status === 'completed' && $describe->hasSnapshot($revision),
+            ] : null,
             'configuration' => [
                 'models' => config('thesis.models'),
                 'methods' => $methods,
                 'default_retrieval_method' => $defaultMethod,
             ],
             'endpoints' => [
-                'history' => route('projects.ask.history', $project),
-                'store' => route('projects.ask.store', $project),
-                'detail' => route('projects.ask.show', [$project, '__QUESTION__']),
+                'history' => $revision ? route('projects.revisions.ask.history', [$project, $revision]) : route('projects.ask.history', $project),
+                'store' => $revision ? route('projects.revisions.ask.store', [$project, $revision]) : route('projects.ask.store', $project),
+                'detail' => $revision ? route('projects.revisions.ask.show', [$project, $revision, '__QUESTION__']) : route('projects.ask.show', [$project, '__QUESTION__']),
             ],
         ]);
     }

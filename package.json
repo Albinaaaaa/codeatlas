@@ -5,6 +5,7 @@
     "scripts": {
         "test:uploads": "node --experimental-strip-types --test tests/frontend/folder-import.test.mjs",
         "test:github": "node --experimental-strip-types --test tests/frontend/github-selection.test.mjs",
+        "test:revisions": "node --experimental-strip-types --test tests/frontend/revisions.test.mjs",
         "build": "vite build",
         "build:ssr": "vite build && vite build --ssr",
         "dev": "vite",

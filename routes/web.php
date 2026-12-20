@@ -7,6 +7,7 @@ use App\Http\Controllers\LocalDirectoryBrowserController;
 use App\Http\Controllers\LocaleController;
 use App\Http\Controllers\LocalProjectSourceController;
 use App\Http\Controllers\ProjectController;
+use App\Http\Controllers\ProjectRevisionController;
 use App\Http\Controllers\ProjectScanController;
 use App\Http\Controllers\RepositoryUploadController;
 use App\Http\Controllers\Research\AiEvaluationController;
@@ -53,6 +54,18 @@ Route::middleware(['auth', 'verified'])->group(function () {
 
     Route::resource('projects', ProjectController::class)
         ->only(['index', 'create', 'store', 'show']);
+
+    Route::get('projects/{project}/revisions', [ProjectRevisionController::class, 'index'])->name('projects.revisions.index');
+    Route::prefix('projects/{project}/revisions/{revision}')->name('projects.revisions.')->scopeBindings()->where([
+        'revision' => '[1-9][0-9]{0,17}',
+    ])->group(function () {
+        Route::get('/', [ProjectController::class, 'show'])->name('show');
+        Route::get('attempts', [ProjectRevisionController::class, 'attempts'])->name('attempts');
+        Route::get('ask', AskPageController::class)->name('ask');
+        Route::get('ask/history', [RepositoryQuestionController::class, 'index'])->name('ask.history');
+        Route::post('ask', [RepositoryQuestionController::class, 'store'])->name('ask.store');
+        Route::get('ask/{question:public_id}', [RepositoryQuestionController::class, 'historicalQuestion'])->name('ask.show');
+    });
 
     Route::prefix('projects/{project}/ask')->name('projects.ask.')->group(function () {
         Route::get('/', AskPageController::class)->name('page');

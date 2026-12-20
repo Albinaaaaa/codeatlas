@@ -111,6 +111,26 @@ To test manually in a development project:
 
 A run whose worker disappears without recording a failure remains ineligible while marked running. Restore normal queue operation and inspect the failed job before retrying.
 
+## Revision history and historical analysis
+
+Open **Revisions** from the project page to see captures from GitHub, browser uploads and local directories. The list sorts by revision creation date, with ID as a tie breaker. It shows twelve revisions per page. Disconnecting a source keeps its revisions and analysis available to the project owner.
+
+The **Active** badge marks the revision selected by the connected source. **View analysis** opens a stable, project-scoped link. This link selects the revision for reading. It does not change source metadata, activate a revision or queue indexing. Use **Return to current revision** to return to the project view.
+
+GitHub commits with identical accepted files share one content revision. Expand **Associated commits** to inspect the recorded repository, branch, full SHA and first association date for each branch and SHA pair. The currently imported SHA comes from the active source metadata. Revision creation time and commit association time are separate.
+
+Expand **Indexing attempts** to see up to ten attempts per page, their stage statuses and timing. The last completed analysis is shown separately from the latest attempt. Raw failure text and private storage metadata are excluded. Historical analysis requires a completed run and reads persisted revision-scoped models, routes, schema, and architecture facts. The profile and technology summary are only available when the stored project profile belongs to that same revision. CodeAtlas keeps one project profile. Other historical summaries are marked unavailable.
+
+A missing snapshot does not erase saved analysis. Historical **Ask AI** requires an available snapshot and a completed latest indexing attempt. Its URL and submission are bound to the selected revision. The worker checks indexed source hashes before preparing evidence and reports an error if files are unreadable or changed. Existing Ask AI retrieval methods are unchanged. Access to this history and to saved repository content follows the project owner policy. It requires no additional GitHub permissions.
+
+To verify in a development project:
+
+1. Import and index a GitHub repository, then synchronize to a commit that changes an accepted file. Open **Revisions** and check that both captures appear, with the second active.
+2. Expand the older revision's **Indexing attempts** and **Associated commits**. Open **View analysis**, check the expected models or routes, and refresh the URL. Check that returning to the project still shows the newer SHA.
+3. From the older revision's analysis, open **Ask AI** and ask about a route unique to that capture. Verify the selected revision and cited source.
+4. Synchronize a commit that changes only an excluded file. Verify the new association appears on the existing revision with its own date.
+5. Disconnect the source and reopen both historical analysis links. Verify that the active badge is cleared and the saved analysis is still readable. Try the same link as a different user and verify access is denied.
+
 ## Manual verification
 
 1. Start CodeAtlas with its usual database, cache and frontend. Sign in and create a project without a source. With configuration omitted, check that GitHub is disabled and existing source options still work.
