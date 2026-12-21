@@ -3,8 +3,8 @@
 namespace Tests\Feature\Projects;
 
 use App\Actions\Projects\RunProjectIndexingStage;
+use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
-use App\Inference\OllamaInference;
 use App\Jobs\AnswerRepositoryQuestionJob;
 use App\Jobs\IndexProjectRevisionStageJob;
 use App\Models\IndexRun;
@@ -134,7 +134,7 @@ class RepositoryUploadTest extends TestCase
             'idempotency_key' => (string) Str::uuid(),
         ])->assertAccepted()->json('id');
         $question = RepositoryQuestion::where('public_id', $id)->sole();
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
         $question->refresh();
         $this->assertSame('completed', $question->status, (string) $question->safe_error);
         $this->assertContains('routes/web.php', array_column($question->source_chunks, 'path'));
@@ -394,7 +394,7 @@ class RepositoryUploadTest extends TestCase
             'revision_id' => $revision, 'question' => 'Which route lists orders?', 'model' => 'qwen2.5-coder:1.5b', 'idempotency_key' => (string) Str::uuid(),
         ])->assertAccepted()->json('id');
         $question = RepositoryQuestion::where('public_id', $id)->sole();
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
         $this->assertSame('completed', $question->refresh()->status);
         $this->assertContains('routes/web.php', array_column($question->source_chunks, 'path'));
     }

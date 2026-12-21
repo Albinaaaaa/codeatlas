@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\AskCodeAtlas;
 
 use App\Actions\Projects\DescribeProjectRevision;
+use App\AskCodeAtlas\ProductModelCatalog;
 use App\Http\Controllers\Controller;
 use App\Models\Project;
 use App\Models\ProjectRevision;
@@ -13,7 +14,7 @@ use LogicException;
 
 class AskPageController extends Controller
 {
-    public function __invoke(Project $project, DescribeProjectRevision $describe, ?ProjectRevision $revision = null): Response
+    public function __invoke(Project $project, DescribeProjectRevision $describe, ProductModelCatalog $catalog, ?ProjectRevision $revision = null): Response
     {
         Gate::authorize('view', $project);
 
@@ -32,7 +33,8 @@ class AskPageController extends Controller
                 'ask_available' => $revision->latestIndexRun?->status === 'completed' && $describe->hasSnapshot($revision),
             ] : null,
             'configuration' => [
-                'models' => config('thesis.models'),
+                'models' => $catalog->publicEntries(),
+                'default_model' => $catalog->defaultId(),
                 'methods' => $methods,
                 'default_retrieval_method' => $defaultMethod,
             ],

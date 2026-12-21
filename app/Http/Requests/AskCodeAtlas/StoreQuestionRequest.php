@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\AskCodeAtlas;
 
+use App\AskCodeAtlas\ProductModelCatalog;
 use App\Models\Project;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
@@ -21,7 +22,7 @@ class StoreQuestionRequest extends FormRequest
     }
 
     /** @return array<string, mixed> */
-    public function rules(): array
+    public function rules(ProductModelCatalog $catalog): array
     {
         $project = $this->route('project');
         $projectId = $project instanceof Project ? $project->id : null;
@@ -29,7 +30,7 @@ class StoreQuestionRequest extends FormRequest
         return [
             'revision_id' => ['required', 'integer', Rule::exists('project_revisions', 'id')->where('project_id', $projectId)],
             'question' => ['required', 'string', 'max:4000'],
-            'model' => ['required', 'string', Rule::in(config('thesis.models', []))],
+            'model' => ['required', 'string', Rule::in($catalog->ids())],
             'retrieval_method' => ['required', 'string', Rule::in(config('thesis.methods', []))],
             'idempotency_key' => ['required', 'uuid'],
         ];

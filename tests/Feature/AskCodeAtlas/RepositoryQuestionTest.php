@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\AskCodeAtlas;
 
+use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
 use App\Inference\OllamaInference;
 use App\Jobs\AnswerRepositoryQuestionJob;
@@ -57,7 +58,7 @@ class RepositoryQuestionTest extends TestCase
                 'prompt_eval_count' => 123, 'eval_count' => 25, 'total_duration' => 456000000, 'load_duration' => 100,
                 'prompt_eval_duration' => 200, 'eval_duration' => 300]));
 
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
 
         $this->actingAs($owner)->getJson('/projects/'.$project->id.'/ask/'.$question->public_id)
             ->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('answer', 'A generated answer.')
@@ -116,7 +117,7 @@ class RepositoryQuestionTest extends TestCase
             DB::enableQueryLog();
             DB::flushQueryLog();
             try {
-                (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+                (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
                 $queries = array_column(DB::getQueryLog(), 'query');
             } finally {
                 DB::disableQueryLog();
@@ -151,7 +152,7 @@ class RepositoryQuestionTest extends TestCase
         $question = RepositoryQuestion::query()->where('public_id', $response->json('id'))->sole();
         file_put_contents($fixture['root'].'/answer.php', '<?php echo "tampered";');
 
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
 
         $this->assertSame('failed', $question->fresh()->status);
         Http::assertNothingSent();
@@ -345,7 +346,7 @@ class RepositoryQuestionTest extends TestCase
             ? Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']])
             : Http::response(['model' => $payload['model'], 'done' => true, 'done_reason' => 'length', 'response' => 'Partial answer.']));
 
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
 
         $this->actingAs($project->owner)->getJson('/projects/'.$project->id.'/ask/'.$question->public_id)
             ->assertOk()->assertJsonPath('status', 'incomplete')->assertJsonPath('answer', 'Partial answer.')
@@ -373,7 +374,8 @@ class RepositoryQuestionTest extends TestCase
             ->assertInertia(fn (Assert $page) => $page
                 ->component('projects/ask/index')
                 ->where('project.id', $project->id)
-                ->where('configuration.models', config('thesis.models'))
+                ->where('configuration.models', fn ($models) => collect($models)->pluck('id')->all() === config('thesis.models'))
+                ->where('configuration.default_model', 'qwen2.5-coder:1.5b')
                 ->where('configuration.methods', config('thesis.methods'))
                 ->where('configuration.default_retrieval_method', 'keyword')
                 ->has('endpoints.history')
@@ -394,7 +396,7 @@ class RepositoryQuestionTest extends TestCase
         $question = RepositoryQuestion::query()->firstOrFail();
         Http::fake(['*/api/show' => fn () => throw new ConnectionException('private endpoint secret')]);
 
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
 
         $this->assertSame('failed', $question->fresh()->status);
         $this->assertStringNotContainsString('secret', $question->fresh()->safe_error);
@@ -449,6 +451,72 @@ class RepositoryQuestionTest extends TestCase
                 'No worker claimed this request. Check the ask queue and submit again.');
         $this->assertSame('incomplete', $question->fresh()->status);
         Http::assertNothingSent();
+    }
+
+    public function test_catalog_and_legacy_queued_ask_do_not_depend_on_the_thesis_model_allowlist(): void
+    {
+        $fixture = $this->researchFixture();
+        $revision = $fixture['revision'];
+        $project = $revision->project;
+        $payload = $this->payload($revision->id);
+        Queue::fake();
+        config([
+            'thesis.models' => ['research-only'],
+            'thesis.context_window_tokens' => 4096,
+            'thesis.context_token_budget' => 1024,
+            'thesis.max_output_tokens' => 64,
+            'services.ollama.lock_store' => 'array',
+            'services.ollama.interactive_lock_wait_seconds' => 1,
+        ]);
+
+        $this->actingAs($project->owner)->get('/projects/'.$project->id.'/ask')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('configuration.models', fn ($models) => collect($models)->pluck('id')->all() === [
+                    'qwen2.5-coder:1.5b', 'qwen2.5-coder:7b', 'qwen2.5-coder:14b',
+                ])->where('configuration.default_model', 'qwen2.5-coder:1.5b')
+                ->where('configuration.models.1.provider', 'ollama')
+                ->where('configuration.models.1.configured_limits', [
+                    'context_window_tokens' => 4096, 'source_context_tokens' => 1024, 'max_output_tokens' => 64,
+                ])->missing('configuration.models.1.url'));
+        $this->postJson('/projects/'.$project->id.'/ask', ['model' => 'research-only'] + $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('model');
+
+        // A pre-upgrade row has the original model ID and original idempotency digest.
+        $legacy = RepositoryQuestion::query()->create([
+            'public_id' => (string) Str::uuid(), 'user_id' => $project->user_id, 'project_id' => $project->id,
+            'project_revision_id' => $revision->id, 'revision_fingerprint' => $fixture['row']['revision_fingerprint'],
+            'question' => $payload['question'], 'requested_model' => $payload['model'], 'retrieval_method' => $payload['retrieval_method'],
+            'status' => 'queued', 'idempotency_key' => $payload['idempotency_key'],
+            'request_sha256' => hash_hmac('sha256', json_encode([
+                'revision_id' => $revision->id, 'question' => $payload['question'],
+                'model' => $payload['model'], 'retrieval_method' => $payload['retrieval_method'],
+            ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), (string) config('app.key')),
+        ]);
+        $this->postJson('/projects/'.$project->id.'/ask', $payload)->assertAccepted()->assertJsonPath('id', $legacy->public_id);
+        Queue::assertNothingPushed();
+
+        $serialized = serialize(new AnswerRepositoryQuestionJob($legacy->id));
+        $job = unserialize($serialized, ['allowed_classes' => [AnswerRepositoryQuestionJob::class]])->withFakeQueueInteractions();
+        $lock = Cache::store('array')->lock('codeatlas:ollama-inference', 60);
+        $this->assertTrue($lock->get());
+        try {
+            app()->call([$job, 'handle']);
+            $job->assertReleased(30);
+            $this->assertSame('queued', $legacy->refresh()->status);
+            Http::assertNothingSent();
+        } finally {
+            $lock->release();
+        }
+        Http::fake([
+            '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192]]),
+            '*/api/generate' => Http::response(['model' => $payload['model'], 'done' => true, 'done_reason' => 'stop', 'response' => 'Legacy answer.']),
+        ]);
+        app()->call([$job, 'handle']);
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/api/generate')
+            && $request['options']['num_ctx'] === 4096 && $request['options']['num_predict'] === 64);
+        $this->getJson('/projects/'.$project->id.'/ask/'.$legacy->public_id)->assertOk()
+            ->assertJsonPath('model', $payload['model'])->assertJsonPath('answer', 'Legacy answer.')
+            ->assertJsonPath('status', 'completed')->assertJsonPath('metrics.actual_input_tokens', null);
     }
 
     /** @return array<string, mixed> */

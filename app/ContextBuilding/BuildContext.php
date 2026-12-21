@@ -25,6 +25,17 @@ final class BuildContext
     /** @return array<string, mixed> */
     public function build(int $revisionId, string $question, string $method, string $model, ?int $budget = null): array
     {
+        $models = config('thesis.models');
+        if (! is_array($models) || ! in_array($model, $models, true)) {
+            throw new InvalidArgumentException('Model must be one of the configured thesis models.');
+        }
+
+        return $this->buildForProfile($revisionId, $question, $method, $model, ContextProfile::fromThesis(), $budget);
+    }
+
+    /** @return array<string,mixed> */
+    public function buildForProfile(int $revisionId, string $question, string $method, string $model, ContextProfile $profile, ?int $budget = null): array
+    {
         if ($revisionId < 1 || trim($question) === '' || ! mb_check_encoding($question, 'UTF-8')) {
             throw new InvalidArgumentException('A positive revision ID and a non-empty UTF-8 question are required.');
         }
@@ -36,30 +47,17 @@ final class BuildContext
             'baseline' => $this->baseline, 'keyword' => $this->keyword, 'structure_aware' => $this->structure,
             default => throw new InvalidArgumentException('Supported methods: baseline, keyword, structure_aware.'),
         };
-        $models = config('thesis.models');
-        if (! is_array($models) || ! in_array($model, $models, true)) {
-            throw new InvalidArgumentException('Model must be one of the configured thesis models.');
-        }
-        $configuredBudget = $this->positive('thesis.context_token_budget');
+        $configuredBudget = $profile->sourceBudget;
         $budget ??= $configuredBudget;
         if ($budget < 1) {
             throw new InvalidArgumentException('Source context budget must be a positive integer.');
         }
-        $output = $this->positive('thesis.max_output_tokens');
-        $window = $this->positive('thesis.context_window_tokens');
-        $margin = $this->positive('thesis.token_estimation.safety_margin_percent');
-        $allowance = $this->positive('thesis.token_estimation.chat_template_allowance_tokens');
-        if ($margin > 100 || config('thesis.token_estimation.method') !== ConservativeTokenEstimator::METHOD) {
-            throw new InvalidArgumentException('Unsupported token estimator or safety margin (expected 1–100 percent).');
-        }
-        $template = config('thesis.prompt.template');
-        $version = config('thesis.prompt.version');
-        $protocol = config('thesis.protocol_version');
-        if (! is_string($template) || ! mb_check_encoding($template, 'UTF-8')
-            || substr_count($template, '{{context}}') !== 1 || substr_count($template, '{{question}}') !== 1
-            || ! is_string($version) || $version === '' || ! is_string($protocol) || $protocol === '') {
-            throw new InvalidArgumentException('A versioned prompt template with exactly one context and question placeholder is required.');
-        }
+        $output = $profile->maxOutputTokens;
+        $window = $profile->contextWindow;
+        $margin = $profile->safetyMarginPercent;
+        $allowance = $profile->templateAllowance;
+        $template = $profile->template;
+
         $evidence = [];
         $prompt = $this->render($template, $question, $evidence);
         $usage = $this->usage($prompt, 0, $allowance, $margin, $output);
@@ -138,23 +136,13 @@ final class BuildContext
 
         return ['revision_id' => $revisionId, 'revision_identifier' => $revision->identifier, 'revision_fingerprint' => $fingerprint,
             'question' => $question, 'selected_context' => $evidence,
-            'model' => $model, 'method' => $method, 'protocol_version' => $protocol, 'prompt_template_version' => $version,
+            'model' => $model, 'method' => $method, 'protocol_version' => $profile->protocolVersion, 'prompt_template_version' => $profile->promptVersion,
             'prompt' => $prompt, 'prompt_hash' => hash('sha256', $prompt), 'selected_chunks' => $selected, 'rejected_chunks' => $rejected,
             'token_usage' => ['is_estimate' => true, 'counting_method' => ConservativeTokenEstimator::METHOD, ...$usage,
                 'actual_prompt_tokens' => null, 'actual_output_tokens' => null],
             'limits' => ['configured_source_context_tokens' => $configuredBudget, 'source_context_tokens' => $budget,
                 'max_output_tokens' => $output, 'context_window_tokens' => $window, 'safety_margin_percent' => $margin,
                 'chat_template_allowance_tokens' => $allowance]];
-    }
-
-    private function positive(string $key): int
-    {
-        $value = config($key);
-        if (! is_int($value) || $value < 1) {
-            throw new InvalidArgumentException($key.' must be a positive integer.');
-        }
-
-        return $value;
     }
 
     /** @param list<array{source: string, content: string}> $evidence */

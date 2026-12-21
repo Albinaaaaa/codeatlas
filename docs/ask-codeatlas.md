@@ -1,6 +1,16 @@
 # Ask CodeAtlas backend
 
-Ask CodeAtlas stores one private question per request and runs inference in the `ask` Horizon queue. Questions, answers, and selected source fragments are encrypted in the database. The API returns only relative source paths, line ranges, retrieval metadata, and actual metrics; it never returns the internal prompt.
+Ask CodeAtlas stores one private question per request and runs inference in the `ask` Horizon queue. Questions, answers, and selected source fragments are encrypted in the database. The authorized detail API returns selected source excerpts with relative paths, line ranges, retrieval metadata and available metrics. The full internal prompt stays on the server.
+
+## Product catalog and generation
+
+`config/ai.php` owns the ordered product catalog and default model. `ProductModelCatalog` supplies the projected metadata to Inertia and validates the stored model ID. The three Ollama model IDs are also the existing request and database values. The selector uses their display names and a localized Ollama description. Existing records and serialized jobs continue to use their original IDs.
+
+The initial profiles inherit the effective context window, source budget, output budget, prompt, estimator, sampling and timeouts from the existing `thesis` configuration. This preserves deployment overrides such as `THESIS_CONTEXT_WINDOW_TOKENS`, `THESIS_CONTEXT_TOKEN_BUDGET`, `THESIS_MAX_OUTPUT_TOKENS` and `THESIS_OLLAMA_TIMEOUT`. There are no new required variables. Model eligibility comes exclusively from the product catalog. The limits shown by the catalog are configured budgets. Native context and completion capabilities come from Ollama inspection at execution time.
+
+`GenerateRepositoryAnswer` uses `BuildContext::buildForProfile()` and resolves the catalog provider through `GenerationProviderResolver`. Each registered `GenerationProvider` accepts a prepared `GenerationRequest` and returns a `GenerationResult` with normalized completion, nullable usage and wall and native duration. A `GenerationException` carries a safe user message and whether a request was submitted. Project and revision selection, immutable snapshot verification, retrieval, answer persistence and idempotency stay in the existing Ask pipeline.
+
+To support another provider, add a tested adapter and an explicit resolver registration. Validate its endpoint and capabilities on the server. Define the product budgets and sampling mapping before adding a catalog entry. This phase registers Ollama only. Thesis commands and experiment runs continue through the existing `OllamaInference` facade. AI Judge keeps its separate grading implementation.
 
 ## Product retrieval default
 
@@ -22,15 +32,23 @@ Legacy revisions are prepared lazily on their next Ask request. Missing markers,
 
 ## Inference scheduling
 
-`OllamaInference::ask` takes the shared `codeatlas:ollama-inference` cache lock before contacting Ollama. Research runs and the existing CLI command call the same service, so they cannot generate in parallel with Ask CodeAtlas. Context preparation occurs before the lock, and lock wait is removed from measured wall time. Research can wait up to the Ollama timeout plus a safety margin for an active Ask generation; the Ask queue waits 15 seconds per attempt by default (`OLLAMA_INTERACTIVE_LOCK_WAIT_SECONDS`) and retries contention at most eight times. The lock expires after the configured Ollama timeout plus a safety margin. `OLLAMA_LOCK_STORE` selects the shared cache store and defaults to `CACHE_STORE` (or Redis when unset); all web and queue workers must use the same shared store.
+`OllamaGenerationProvider::generate()` takes the shared `codeatlas:ollama-inference` cache lock before contacting Ollama. Research and CLI reach the same adapter through `OllamaInference`. AI Judge holds the same lock in its separate path. Product and Research each acquire it once through the adapter, across model inspection and generation. Context preparation occurs before the lock, and lock wait is removed from measured wall time. Research can wait up to the Ollama timeout plus a safety margin for an active Ask generation; the Ask queue waits 15 seconds per attempt by default (`OLLAMA_INTERACTIVE_LOCK_WAIT_SECONDS`) and retries contention at most eight times. The lock expires after the configured Ollama timeout plus a safety margin. `OLLAMA_LOCK_STORE` selects the shared cache store and defaults to `CACHE_STORE` (or Redis when unset); all web and queue workers must use the same shared store.
 
 The Ask worker is limited to one Horizon process. It waits for an active inference for a bounded period, retries lock contention a bounded number of times, then records an incomplete state rather than submitting a duplicate generation. Research remains on its existing single-process `research` queue.
 
 ## Local operation
 
-1. Apply the new database migration with `php artisan migrate` after checking the intended database.
+1. For a fresh installation, apply pending database migrations with `php artisan migrate` after checking the intended database.
 2. Configure Redis and set `CACHE_STORE=redis` or `OLLAMA_LOCK_STORE=redis` so HTTP, Horizon, and CLI processes share the inference lock.
 3. Start or reload Horizon with `php artisan horizon` / `php artisan horizon:terminate`; check it with `php artisan horizon:status`.
 4. Ensure the `supervisor-ask` and existing `supervisor-research` supervisors are enabled in the active Horizon environment.
 
 Stale `queued`, `preparing`, or `running` records are marked incomplete when their owner opens history or a detail URL. An interrupted generation is never replayed automatically; check the worker and submit a fresh question to retry it.
+
+## Manual check
+
+1. Run `php artisan thesis:preflight` to verify the expected models are installed at the configured Ollama endpoint.
+2. Open Ask AI for a test project with an indexed PHP snapshot. Check that the three Qwen models are ordered by tag and the first is selected. Submit a question using the default Keyword method.
+3. Wait for completion and inspect the source citations, usage and latency. Reopen the saved question. Open Ask AI from an older revision and verify that the cited source belongs to that revision.
+4. On a development instance, pause Ollama temporarily and submit another question. Confirm the safe unavailable or timeout message, then restore the service.
+5. For a CLI compatibility check, use `thesis:context` on the same test revision and compare its prompt hash with a successful `thesis:ask` using the same question, model and method.

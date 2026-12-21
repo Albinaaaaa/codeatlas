@@ -3,10 +3,10 @@
 namespace Tests\Feature\Projects;
 
 use App\Actions\Projects\ScanProjectRepository;
+use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
 use App\ContextBuilding\BuildContext;
 use App\Enums\ProjectSourceType;
-use App\Inference\OllamaInference;
 use App\Jobs\AnswerRepositoryQuestionJob;
 use App\Jobs\ScanProjectRepositoryJob;
 use App\Models\CodeChunk;
@@ -413,7 +413,7 @@ class RepositoryScanTest extends TestCase
             'revision_id' => $revision->id, 'question' => $text, 'model' => 'qwen2.5-coder:1.5b', 'idempotency_key' => (string) Str::uuid(),
         ])->assertAccepted();
         $question = RepositoryQuestion::query()->where('public_id', $response->json('id'))->sole();
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
         Queue::swap($queue);
         $savedQuestion = $question->fresh();
         $answer = $savedQuestion->getAttributes();

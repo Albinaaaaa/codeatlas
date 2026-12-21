@@ -2,9 +2,8 @@
 
 namespace App\Jobs;
 
+use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
-use App\Inference\OllamaInference;
-use App\Inference\OllamaInferenceException;
 use App\Models\ProjectRevision;
 use App\Models\RepositoryQuestion;
 use Illuminate\Bus\Queueable;
@@ -39,7 +38,7 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
         return (string) $this->questionId;
     }
 
-    public function handle(BuildRevisionChunks $chunks, OllamaInference $inference): void
+    public function handle(BuildRevisionChunks $chunks, GenerateRepositoryAnswer $inference): void
     {
         $claimed = DB::transaction(function (): bool {
             $question = RepositoryQuestion::query()->lockForUpdate()->findOrFail($this->questionId);
@@ -69,31 +68,45 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             // This service reads and verifies the immutable snapshot; it never scans the live project source.
             $chunks->ensurePrepared($revision->id);
             $question->forceFill(['status' => 'running', 'heartbeat_at' => now()])->save();
-            $result = $inference->ask($revision->id, $question->question, $question->retrieval_method,
-                $question->requested_model, (int) config('services.ollama.interactive_lock_wait_seconds', 15));
-            if (($result['revision_fingerprint'] ?? null) !== $question->revision_fingerprint
-                || ($result['revision_id'] ?? null) !== $revision->id
-                || ($result['question'] ?? null) !== $question->question) {
+            $attempt = $inference->handle($revision->id, $question->question, $question->retrieval_method, $question->requested_model);
+            $context = $attempt['context'];
+            if (($context['revision_fingerprint'] ?? null) !== $question->revision_fingerprint
+                || ($context['revision_id'] ?? null) !== $revision->id
+                || ($context['question'] ?? null) !== $question->question) {
                 throw new \RuntimeException('Inference provenance did not match the selected repository revision.');
             }
 
-            $completion = $result['completion'] ?? [];
-            $metrics = $result['actual_metrics'] ?? [];
-            $selectedChunks = $this->safeChunks($result['selected_chunks'] ?? []);
-            $context = $this->safeContext($result['selected_context'] ?? [], $selectedChunks);
-            $status = ($completion['status'] ?? null) === 'complete' ? 'completed' : 'incomplete';
-            $question->forceFill([
-                'answer' => $result['answer'],
-                'source_context' => $context,
-                'source_chunks' => $selectedChunks,
-                'prompt_sha256' => $result['prompt_hash'],
-                'estimated_prompt_tokens' => $result['estimated_token_usage']['prompt_tokens'] ?? null,
-                'actual_input_tokens' => $metrics['prompt_eval_count'] ?? null,
-                'actual_output_tokens' => $metrics['eval_count'] ?? null,
-                'inference_duration_ns' => $metrics['total_duration'] ?? null,
-                'inference_wall_ms' => $result['timings_ms']['inference_wall'] ?? null,
-                'completion_status' => $completion['status'] ?? 'unknown',
-                'stop_reason' => $completion['stop_reason'] ?? null,
+            $selected = $this->safeChunks($context['selected_chunks']);
+            $evidence = [
+                'source_context' => $this->safeContext($context['selected_context'], $selected),
+                'source_chunks' => $selected,
+                'prompt_sha256' => $context['prompt_hash'],
+                'estimated_prompt_tokens' => $context['token_usage']['prompt_tokens'],
+            ];
+            $failure = $attempt['error'];
+            if ($failure !== null) {
+                $status = $failure->submissionAttempted ? 'incomplete' : 'failed';
+                $question->forceFill($evidence + [
+                    'status' => $status,
+                    'completion_status' => $status,
+                    'safe_error' => $failure->userMessage,
+                    'heartbeat_at' => now(),
+                    'completed_at' => now(),
+                ])->save();
+
+                return;
+            }
+            $result = $attempt['result'];
+            assert($result !== null);
+            $status = $result->completion === 'complete' ? 'completed' : 'incomplete';
+            $question->forceFill($evidence + [
+                'answer' => $result->text,
+                'actual_input_tokens' => $result->inputTokens,
+                'actual_output_tokens' => $result->outputTokens,
+                'inference_duration_ns' => $result->nativeDurationNs,
+                'inference_wall_ms' => $result->inferenceWallMs,
+                'completion_status' => $result->completion,
+                'stop_reason' => $result->stopReason,
                 'status' => $status,
                 'safe_error' => $status === 'completed' ? null : 'The model stopped before completing its answer.',
                 'heartbeat_at' => now(),
@@ -108,22 +121,6 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             }
             $question->forceFill(['status' => 'incomplete', 'safe_error' => 'Another inference is still running. Submit the question again later.',
                 'completed_at' => now()])->save();
-        } catch (OllamaInferenceException $exception) {
-            $attempt = $exception->attemptData();
-            $context = $attempt['context'] ?? [];
-            $submitted = ($attempt['submission_attempted'] ?? false) === true;
-            $question->forceFill([
-                'source_context' => is_array($context) ? $this->safeContext($context['selected_context'] ?? [],
-                    $this->safeChunks($context['selected_chunks'] ?? [])) : [],
-                'source_chunks' => is_array($context) ? $this->safeChunks($context['selected_chunks'] ?? []) : [],
-                'prompt_sha256' => is_array($context) ? ($context['prompt_hash'] ?? null) : null,
-                'estimated_prompt_tokens' => is_array($context) ? ($context['token_usage']['prompt_tokens'] ?? null) : null,
-                'status' => $submitted ? 'incomplete' : 'failed',
-                'completion_status' => $submitted ? 'incomplete' : 'failed',
-                'safe_error' => $this->safeInferenceError($exception->getMessage()),
-                'heartbeat_at' => now(),
-                'completed_at' => now(),
-            ])->save();
         } catch (Throwable) {
             $question->forceFill(['status' => 'failed', 'safe_error' => 'The repository snapshot or inference service could not complete this question.',
                 'heartbeat_at' => now(), 'completed_at' => now()])->save();
@@ -187,15 +184,5 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
         }
 
         return $sources;
-    }
-
-    private function safeInferenceError(string $message): string
-    {
-        return match (true) {
-            str_contains($message, 'connection failure or timeout') => 'Ollama is unavailable or the inference request timed out.',
-            str_contains($message, 'empty answer') => 'Ollama returned an empty answer.',
-            str_contains($message, 'Incomplete') => 'Ollama returned an incomplete answer.',
-            default => 'Ollama could not complete the inference request.',
-        };
     }
 }

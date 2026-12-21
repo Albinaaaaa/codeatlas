@@ -53,7 +53,8 @@ type Props = {
         ask_available: boolean;
     } | null;
     configuration: {
-        models: string[];
+        models: { id: string; name: string; description_key: string }[];
+        default_model: string;
         methods: string[];
         default_retrieval_method: string;
     };
@@ -98,7 +99,7 @@ export default function AskIndex({
     const [revisionId, setRevisionId] = useState(
         viewedRevision ? String(viewedRevision.id) : '',
     );
-    const [model, setModel] = useState(configuration.models[0] ?? '');
+    const [model, setModel] = useState(configuration.default_model);
     const [method, setMethod] = useState(
         configuration.default_retrieval_method,
     );
@@ -418,6 +419,9 @@ export default function AskIndex({
         }
     };
 
+    const selectedModel = configuration.models.find(
+        (item) => item.id === model,
+    );
     const statusLabel = (status: Status) => t(`ask.status.${status}`);
     const seconds =
         detail?.metrics.inference_duration_ns == null
@@ -578,14 +582,21 @@ export default function AskIndex({
                                                 {configuration.models.map(
                                                     (item) => (
                                                         <option
-                                                            key={item}
-                                                            value={item}
+                                                            key={item.id}
+                                                            value={item.id}
                                                         >
-                                                            {item}
+                                                            {item.name}
                                                         </option>
                                                     ),
                                                 )}
                                             </select>
+                                            {selectedModel && (
+                                                <p className="text-xs text-muted-foreground">
+                                                    {t(
+                                                        selectedModel.description_key,
+                                                    )}
+                                                </p>
+                                            )}
                                             <InputError
                                                 message={fieldErrors.model?.[0]}
                                             />

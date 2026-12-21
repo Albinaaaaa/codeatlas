@@ -4,8 +4,8 @@ namespace Tests\Feature\Projects;
 
 use App\Actions\Projects\RunProjectIndexingStage;
 use App\Actions\Projects\ScanProjectRepository;
+use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
-use App\Inference\OllamaInference;
 use App\Jobs\AnswerRepositoryQuestionJob;
 use App\Jobs\IndexProjectRevisionStageJob;
 use App\Models\IndexRun;
@@ -197,7 +197,7 @@ final class ProjectRevisionHistoryTest extends TestCase
             '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192], 'capabilities' => ['completion']]),
             '*/api/generate' => Http::response(['model' => 'qwen2.5-coder:1.5b', 'done' => true, 'done_reason' => 'stop', 'response' => 'GET /orders.']),
         ]);
-        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(OllamaInference::class));
+        (new AnswerRepositoryQuestionJob($question->id))->handle(app(BuildRevisionChunks::class), app(GenerateRepositoryAnswer::class));
         $this->getJson($ask.'/'.$questionId)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('revision', $revision->identifier);
         $this->assertContains('routes/web.php', array_column($question->refresh()->source_chunks, 'path'));
         $this->assertSame($active->id, $this->project->pinnedRevisionId());
