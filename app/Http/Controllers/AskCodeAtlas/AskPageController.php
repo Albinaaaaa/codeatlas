@@ -3,10 +3,12 @@
 namespace App\Http\Controllers\AskCodeAtlas;
 
 use App\Actions\Projects\DescribeProjectRevision;
+use App\AskCodeAtlas\GroqPilot;
 use App\AskCodeAtlas\ProductModelCatalog;
 use App\Http\Controllers\Controller;
 use App\Models\Project;
 use App\Models\ProjectRevision;
+use App\Models\User;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -14,9 +16,12 @@ use LogicException;
 
 class AskPageController extends Controller
 {
-    public function __invoke(Project $project, DescribeProjectRevision $describe, ProductModelCatalog $catalog, ?ProjectRevision $revision = null): Response
+    public function __invoke(Project $project, DescribeProjectRevision $describe, ProductModelCatalog $catalog, GroqPilot $pilot, ?ProjectRevision $revision = null): Response
     {
         Gate::authorize('view', $project);
+        $user = request()->user();
+        assert($user instanceof User);
+        $cloudAvailable = $pilot->available($user->id, $project->id);
 
         $methods = config('thesis.methods', []);
         $defaultMethod = config('codeatlas.ask.default_retrieval_method');
@@ -33,7 +38,9 @@ class AskPageController extends Controller
                 'ask_available' => $revision->latestIndexRun?->status === 'completed' && $describe->hasSnapshot($revision),
             ] : null,
             'configuration' => [
-                'models' => $catalog->publicEntries(),
+                'models' => $catalog->publicEntries($cloudAvailable),
+                'groq_available' => $cloudAvailable,
+                'consent_version' => $cloudAvailable ? GroqPilot::CONSENT_VERSION : null,
                 'default_model' => $catalog->defaultId(),
                 'methods' => $methods,
                 'default_retrieval_method' => $defaultMethod,

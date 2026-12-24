@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\AskCodeAtlas;
 
+use App\AskCodeAtlas\GroqPilot;
+use App\AskCodeAtlas\ProductModelCatalog;
 use App\AskCodeAtlas\RecoverStaleQuestions;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AskCodeAtlas\StoreQuestionRequest;
@@ -17,6 +19,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
 
 class RepositoryQuestionController extends Controller
@@ -46,6 +49,7 @@ class RepositoryQuestionController extends Controller
                 'id' => $question->public_id,
                 'question' => $question->question,
                 'model' => $question->requested_model,
+                'provider' => $question->requested_provider ?? 'ollama',
                 'retrieval_method' => $question->retrieval_method,
                 'status' => $question->status,
                 'revision' => $question->revision->identifier,
@@ -56,9 +60,8 @@ class RepositoryQuestionController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
-    public function store(StoreQuestionRequest $request, Project $project, ?ProjectRevision $revision = null): JsonResponse
+    public function store(StoreQuestionRequest $request, Project $project, ProductModelCatalog $catalog, GroqPilot $pilot, ?ProjectRevision $revision = null): JsonResponse
     {
-        $this->authorizeProject($project);
         $user = $request->user();
         assert($user instanceof User);
         if ($revision !== null) {
@@ -66,16 +69,33 @@ class RepositoryQuestionController extends Controller
             abort_unless($revision->latestIndexRun?->status === 'completed', 422, __('ui.projects.revisions.ask_unavailable'));
         }
         $key = (string) $request->validated('idempotency_key');
-        $requestHash = hash_hmac('sha256', json_encode([
-            'revision_id' => $request->integer('revision_id'),
-            'question' => trim((string) $request->validated('question')),
-            'model' => $request->validated('model'),
-            'retrieval_method' => $request->validated('retrieval_method'),
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), (string) config('app.key'));
+        $text = trim((string) $request->validated('question'));
+        $modelId = (string) $request->validated('model');
+        $model = $catalog->get($modelId);
+        $provider = (string) $request->validated('provider', 'ollama');
+        $method = (string) $request->validated('retrieval_method');
+        $consent = null;
+        if ($provider !== $model['provider'] || ! $catalog->enabled($modelId)) {
+            throw ValidationException::withMessages(['model' => __('ui.ask.groq_errors.model_unavailable')]);
+        }
+        if ($provider === 'groq') {
+            if (! $pilot->available($user->id, $project->id)) {
+                throw ValidationException::withMessages(['provider' => __('ui.ask.groq_errors.unavailable')]);
+            }
+            if ($request->validated('external_consent') !== true || $request->validated('consent_version') !== GroqPilot::CONSENT_VERSION) {
+                throw ValidationException::withMessages(['external_consent' => __('ui.ask.groq_errors.consent_required')]);
+            }
+            $consent = GroqPilot::CONSENT_VERSION;
+        }
+        $revisionId = $request->integer('revision_id');
+        $requestHash = RepositoryQuestion::requestFingerprint($user->id, $project->id, $revisionId, $text, $model['model'], $method, $provider, $consent);
         $existing = RepositoryQuestion::query()->where('user_id', $user->id)->where('project_id', $project->id)
             ->where('idempotency_key', $key)->first();
         if ($existing !== null) {
-            abort_unless(hash_equals($existing->request_sha256, $requestHash), Response::HTTP_CONFLICT, 'This idempotency key was already used for a different question.');
+            $hash = $existing->requested_provider === null && $provider === 'ollama'
+                ? RepositoryQuestion::requestFingerprint($user->id, $project->id, $revisionId, $text, $model['model'], $method, null, null)
+                : $requestHash;
+            abort_unless(hash_equals($existing->request_sha256, $hash), Response::HTTP_CONFLICT, 'This idempotency key was already used for a different question.');
 
             return response()->json($this->summary($existing), Response::HTTP_ACCEPTED)
                 ->header('Cache-Control', 'private, no-store');
@@ -91,8 +111,7 @@ class RepositoryQuestionController extends Controller
         abort_unless(($snapshot['path'] ?? null) === $expectedSnapshot
             && Storage::disk('repository_snapshots')->directoryExists($expectedSnapshot),
             Response::HTTP_UNPROCESSABLE_ENTITY, 'The selected repository snapshot is unavailable.');
-        $questionText = trim((string) $request->validated('question'));
-        abort_if($questionText === '', Response::HTTP_UNPROCESSABLE_ENTITY, 'The question must contain non-whitespace text.');
+        abort_if($text === '', Response::HTTP_UNPROCESSABLE_ENTITY, 'The question must contain non-whitespace text.');
 
         try {
             $question = DB::transaction(fn (): RepositoryQuestion => RepositoryQuestion::query()->create([
@@ -101,9 +120,13 @@ class RepositoryQuestionController extends Controller
                 'project_id' => $project->id,
                 'project_revision_id' => $revision->id,
                 'revision_fingerprint' => $fingerprint,
-                'question' => $questionText,
-                'requested_model' => (string) $request->validated('model'),
-                'retrieval_method' => (string) $request->validated('retrieval_method'),
+                'question' => $text,
+                'requested_model' => $model['model'],
+                'requested_provider' => $provider,
+                'model_profile_version' => $consent !== null ? GroqPilot::PROFILE_VERSION : 'ollama-v1',
+                'consent_version' => $consent,
+                'consented_at' => $consent !== null ? now() : null,
+                'retrieval_method' => $method,
                 'status' => 'queued',
                 'idempotency_key' => $key,
                 'request_sha256' => $requestHash,
@@ -157,11 +180,14 @@ class RepositoryQuestionController extends Controller
                 'estimated_prompt_tokens' => $question->estimated_prompt_tokens,
                 'actual_input_tokens' => $question->actual_input_tokens,
                 'actual_output_tokens' => $question->actual_output_tokens,
+                'actual_total_tokens' => $question->actual_total_tokens,
                 'inference_duration_ns' => $question->inference_duration_ns,
                 'inference_wall_ms' => $question->inference_wall_ms,
             ],
             'completion' => ['status' => $question->completion_status, 'stop_reason' => $question->stop_reason],
-            'safe_error' => $question->safe_error,
+            'safe_error' => $question->requested_provider === 'groq' && $question->error_code !== null
+                ? __('ui.ask.groq_errors.'.$question->error_code) : $question->safe_error,
+            'error_code' => $question->error_code,
         ])->header('Cache-Control', 'private, no-store');
     }
 
@@ -172,6 +198,8 @@ class RepositoryQuestionController extends Controller
             'id' => $question->public_id,
             'question' => $question->question,
             'model' => $question->requested_model,
+            'provider' => $question->requested_provider ?? 'ollama',
+            'returned_model' => $question->returned_model,
             'retrieval_method' => $question->retrieval_method,
             'revision' => $question->revision->identifier,
             'revision_fingerprint' => $question->revision_fingerprint,

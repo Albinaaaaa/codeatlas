@@ -62,7 +62,7 @@ final class BuildContext
         $prompt = $this->render($template, $question, $evidence);
         $usage = $this->usage($prompt, 0, $allowance, $margin, $output);
         if ($usage['total_reserved_tokens'] > $window) {
-            throw new InvalidArgumentException('Question, prompt overhead, safety margin and reserved output exceed the model context window.');
+            throw new ContextBudgetExceeded('Question, prompt overhead, safety margin and reserved output exceed the model context window.');
         }
         $candidates = $strategy->retrieve($revisionId, $question);
         $byId = [];

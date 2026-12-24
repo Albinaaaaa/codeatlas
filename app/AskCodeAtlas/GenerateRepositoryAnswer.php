@@ -3,11 +3,14 @@
 namespace App\AskCodeAtlas;
 
 use App\ContextBuilding\BuildContext;
+use App\ContextBuilding\ContextBudgetExceeded;
 use App\ContextBuilding\ContextProfile;
 use App\Inference\GenerationException;
 use App\Inference\GenerationProviderResolver;
 use App\Inference\GenerationRequest;
 use App\Inference\GenerationResult;
+use App\Inference\GroqGenerationProvider;
+use App\Models\RepositoryQuestion;
 use InvalidArgumentException;
 
 final readonly class GenerateRepositoryAnswer
@@ -16,35 +19,74 @@ final readonly class GenerateRepositoryAnswer
         private BuildContext $builder,
         private ProductModelCatalog $catalog,
         private GenerationProviderResolver $providers,
+        private GroqPilot $pilot,
     ) {}
 
     /** @return array{context:array<string,mixed>,result:GenerationResult|null,error:GenerationException|null} */
-    public function handle(int $revisionId, #[\SensitiveParameter] string $question, string $method, string $modelId): array
+    public function handle(RepositoryQuestion $question): array
     {
-        $model = $this->catalog->get($modelId);
-        $provider = $this->providers->resolve($model['provider']);
-        $profile = ContextProfile::fromThesis();
-        $context = $this->builder->buildForProfile($revisionId, $question, $method, $model['model'], $profile);
+        $providerId = $question->requested_provider ?? 'ollama';
+        $cloud = $providerId === 'groq';
+        try {
+            $model = $this->catalog->get($question->requested_model);
+            $supported = $model['provider'] === $providerId && $this->catalog->enabled($question->requested_model);
+        } catch (InvalidArgumentException) {
+            $supported = false;
+        }
+        if (! $supported || ! isset($model) || ($cloud && $model['model'] !== $question->requested_model)) {
+            if ($cloud) {
+                throw GroqGenerationProvider::failure('model_unavailable');
+            }
+            throw new InvalidArgumentException('The selected model is unavailable.');
+        }
+        $provider = $this->providers->resolve($providerId);
+        if ($cloud) {
+            $this->pilot->assertAuthorized($question);
+        }
+        $profile = $cloud ? $this->pilot->profile() : ContextProfile::fromThesis();
+        try {
+            $context = $this->builder->buildForProfile($question->project_revision_id, $question->question,
+                $question->retrieval_method, $model['model'], $profile);
+        } catch (ContextBudgetExceeded $failure) {
+            throw $cloud ? GroqGenerationProvider::failure('context_limit') : $failure;
+        }
+        if ($context['revision_fingerprint'] !== $question->revision_fingerprint
+            || $context['revision_id'] !== $question->project_revision_id || $context['question'] !== $question->question) {
+            throw new InvalidArgumentException('Inference provenance did not match the selected repository revision.');
+        }
 
         // Existing deployments supply these values through the thesis keys. The catalog controls model eligibility.
         $options = [];
-        foreach ($model['generation_options'] as $key) {
+        foreach ($cloud ? [] : $model['generation_options'] as $key) {
             $value = config('thesis.generation.'.$key);
             if (! is_int($value) && ! is_float($value)) {
                 throw new InvalidArgumentException('Invalid Ask AI generation configuration.');
             }
             $options[$key] = $value;
         }
-        $timeout = config('thesis.inference.timeout_seconds');
-        $connectTimeout = config('thesis.inference.connect_timeout_seconds');
+        $timeout = $cloud ? config('services.groq.timeout_seconds') : config('thesis.inference.timeout_seconds');
+        $connectTimeout = $cloud ? config('services.groq.connect_timeout_seconds') : config('thesis.inference.connect_timeout_seconds');
         if (! is_int($timeout) || ! is_int($connectTimeout)) {
             throw new InvalidArgumentException('Invalid Ask AI timeouts.');
         }
+        if ($cloud && ($timeout < 1 || $timeout > 120 || $connectTimeout < 1 || $connectTimeout > min(15, $timeout))) {
+            throw GroqGenerationProvider::failure('unavailable');
+        }
         $request = new GenerationRequest($model['model'], $context['prompt'], $profile->maxOutputTokens,
             $profile->contextWindow, $options, $timeout, $connectTimeout,
-            (int) config('services.'.$model['provider'].'.interactive_lock_wait_seconds', 15));
+            $cloud ? null : (int) config('services.ollama.interactive_lock_wait_seconds', 15));
+        if ($cloud) {
+            $this->pilot->inspect($request->prompt);
+        }
         try {
-            return ['context' => $context, 'result' => $provider->generate($request), 'error' => null];
+            if ($cloud) {
+                $result = $this->pilot->generate($question, $context['token_usage']['total_reserved_tokens'],
+                    fn (): GenerationResult => $provider->generate($request));
+            } else {
+                $result = $provider->generate($request);
+            }
+
+            return ['context' => $context, 'result' => $result, 'error' => null];
         } catch (GenerationException $failure) {
             return ['context' => $context, 'result' => null, 'error' => $failure];
         }

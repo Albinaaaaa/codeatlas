@@ -6,8 +6,8 @@ use App\ContextBuilding\ContextProfile;
 use InvalidArgumentException;
 
 /**
- * @phpstan-type ModelEntry array{provider:string,model:string,name:string}
- * @phpstan-type CatalogEntry array{provider:string,model:string,name:string,execution:string,description_key:string,generation_options:list<string>}
+ * @phpstan-type ModelEntry array{provider:string,model:string,name:string,description_key?:string,parameter_count?:int,native_context?:int,native_output?:int,preview?:bool}
+ * @phpstan-type CatalogEntry array{provider:string,model:string,name:string,description_key:string,execution:string,generation_options:list<string>,parameter_count?:int,native_context?:int,native_output?:int,preview?:bool}
  */
 final class ProductModelCatalog
 {
@@ -20,7 +20,7 @@ final class ProductModelCatalog
     public function defaultId(): string
     {
         $id = config('ai.default_model');
-        if (! is_string($id) || ! isset($this->models()[$id])) {
+        if (! is_string($id) || ($this->models()[$id]['provider'] ?? null) !== 'ollama') {
             throw new InvalidArgumentException('The default Ask AI model must be in the product catalog.');
         }
 
@@ -46,24 +46,38 @@ final class ProductModelCatalog
     }
 
     /** @return list<array<string,mixed>> */
-    public function publicEntries(): array
+    public function publicEntries(bool $cloudAvailable): array
     {
-        $profile = ContextProfile::fromThesis();
+        $local = ContextProfile::fromThesis();
         $entries = [];
         foreach ($this->ids() as $id) {
+            $model = $this->get($id);
+            $isCloud = $model['provider'] === 'groq';
+            if ($isCloud && ! $cloudAvailable) {
+                continue;
+            }
             $entries[] = [
                 'id' => $id,
-                ...$this->get($id),
-                'parameter_count' => null,
+                ...$model,
+                'parameter_count' => $model['parameter_count'] ?? null,
+                'capabilities' => $isCloud ? ['text', 'reasoning'] : ['text'],
+                'available' => $this->enabled($id),
                 'configured_limits' => [
-                    'context_window_tokens' => $profile->contextWindow,
-                    'source_context_tokens' => $profile->sourceBudget,
-                    'max_output_tokens' => $profile->maxOutputTokens,
+                    'context_window_tokens' => $isCloud ? GroqPilot::REQUEST_BUDGET : $local->contextWindow,
+                    'source_context_tokens' => $isCloud ? GroqPilot::SOURCE_BUDGET : $local->sourceBudget,
+                    'max_output_tokens' => $isCloud ? GroqPilot::OUTPUT_BUDGET : $local->maxOutputTokens,
                 ],
             ];
         }
 
         return $entries;
+    }
+
+    public function enabled(string $id): bool
+    {
+        $model = $this->get($id);
+
+        return ! ($model['preview'] ?? false) || config('services.groq.preview_enabled') === true;
     }
 
     /** @return array<string,ModelEntry> */
@@ -82,6 +96,18 @@ final class ProductModelCatalog
                 throw new InvalidArgumentException('Invalid Ask AI model configuration.');
             }
             $validated[$id] = ['provider' => $model['provider'], 'model' => $model['model'], 'name' => $model['name']];
+            if ($model['provider'] === 'groq') {
+                if ($id !== $model['model'] || ! is_string($model['description_key'] ?? null)
+                    || ! is_int($model['parameter_count'] ?? null) || ! is_int($model['native_context'] ?? null)
+                    || ! is_int($model['native_output'] ?? null) || ! is_bool($model['preview'] ?? null)) {
+                    throw new InvalidArgumentException('Invalid Groq model configuration.');
+                }
+                $validated[$id] += [
+                    'description_key' => $model['description_key'], 'parameter_count' => $model['parameter_count'],
+                    'native_context' => $model['native_context'], 'native_output' => $model['native_output'],
+                    'preview' => $model['preview'],
+                ];
+            }
         }
 
         return $validated;

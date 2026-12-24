@@ -7,6 +7,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { useTranslations } from '@/hooks/use-translations';
+import {
+    askConsentScope,
+    buildAskPayload,
+    firstProviderModel,
+} from '@/lib/ask-provider';
+import type { AskPayload, AskProvider } from '@/lib/ask-provider';
 import type { ResearchProject } from '@/types/research';
 
 type Revision = { id: number; identifier: string; fingerprint: string };
@@ -14,6 +20,8 @@ type HistoryQuestion = {
     id: string;
     question: string;
     model: string;
+    provider: AskProvider;
+    returned_model?: string | null;
     retrieval_method: string;
     status: Status;
     revision: string;
@@ -38,6 +46,7 @@ type Detail = HistoryQuestion & {
         estimated_prompt_tokens: number | null;
         actual_input_tokens: number | null;
         actual_output_tokens: number | null;
+        actual_total_tokens: number | null;
         inference_duration_ns: number | null;
         inference_wall_ms: number | null;
     };
@@ -53,7 +62,23 @@ type Props = {
         ask_available: boolean;
     } | null;
     configuration: {
-        models: { id: string; name: string; description_key: string }[];
+        models: {
+            id: string;
+            name: string;
+            description_key: string;
+            provider: AskProvider;
+            available: boolean;
+            preview?: boolean;
+            parameter_count: number | null;
+            native_context?: number;
+            native_output?: number;
+            configured_limits: {
+                source_context_tokens: number;
+                max_output_tokens: number;
+            };
+        }[];
+        groq_available: boolean;
+        consent_version: string | null;
         default_model: string;
         methods: string[];
         default_retrieval_method: string;
@@ -100,6 +125,8 @@ export default function AskIndex({
         viewedRevision ? String(viewedRevision.id) : '',
     );
     const [model, setModel] = useState(configuration.default_model);
+    const [provider, setProvider] = useState<AskProvider>('ollama');
+    const [consent, setConsent] = useState<string | null>(null);
     const [method, setMethod] = useState(
         configuration.default_retrieval_method,
     );
@@ -116,13 +143,18 @@ export default function AskIndex({
     const [retryAvailable, setRetryAvailable] = useState(false);
     const keyRef = useRef<string | null>(null);
     const advancedSettingsRef = useRef<HTMLDetailsElement>(null);
-    const payloadRef = useRef<{
-        revision_id: number;
-        question: string;
-        model: string;
-        retrieval_method: string;
-    } | null>(null);
+    const payloadRef = useRef<AskPayload | null>(null);
     const mountedRef = useRef(true);
+    const draft = {
+        provider,
+        revision_id: Number(revisionId),
+        question: question.trim(),
+        model,
+        retrieval_method: method,
+    };
+    const consentScope = configuration.consent_version
+        ? askConsentScope(draft, project.id, configuration.consent_version)
+        : null;
 
     const loadHistory = useCallback(
         async (signal?: AbortSignal) => {
@@ -321,12 +353,19 @@ export default function AskIndex({
                 return;
             }
 
-            payload = {
-                revision_id: Number(revisionId),
-                question: question.trim(),
-                model,
-                retrieval_method: method,
-            };
+            payload = buildAskPayload(
+                draft,
+                project.id,
+                configuration.consent_version,
+                consent,
+            );
+
+            if (!payload) {
+                setError(t('ask.groq_errors.consent_required'));
+
+                return;
+            }
+
             payloadRef.current = payload;
             keyRef.current = crypto.randomUUID();
         }
@@ -360,6 +399,7 @@ export default function AskIndex({
             keyRef.current = null;
             payloadRef.current = null;
             setQuestion('');
+            setConsent(null);
             setDetail(null);
             const url = new URL(window.location.href);
             url.searchParams.set('question', accepted.id);
@@ -400,6 +440,8 @@ export default function AskIndex({
                     'revision_id',
                     'question',
                     'model',
+                    'provider',
+                    'external_consent',
                     'retrieval_method',
                 ].some((field) => Boolean(failure.errors?.[field]?.[0]));
 
@@ -506,6 +548,7 @@ export default function AskIndex({
                                                 className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm ring-offset-background outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                                 value={revisionId}
                                                 onChange={(event) => {
+                                                    setConsent(null);
                                                     setRevisionId(
                                                         event.target.value,
                                                     );
@@ -556,6 +599,58 @@ export default function AskIndex({
                                             )}
                                         </div>
                                         <div className="space-y-2">
+                                            <Label htmlFor="provider">
+                                                {t('ask.provider')}
+                                            </Label>
+                                            <select
+                                                id="provider"
+                                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                                value={provider}
+                                                disabled={
+                                                    submitting || retryAvailable
+                                                }
+                                                onChange={(event) => {
+                                                    const next =
+                                                        event.target.value ===
+                                                        'groq'
+                                                            ? 'groq'
+                                                            : 'ollama';
+                                                    setProvider(next);
+                                                    setModel(
+                                                        firstProviderModel(
+                                                            configuration.models,
+                                                            next,
+                                                            configuration.default_model,
+                                                        ),
+                                                    );
+                                                    setConsent(null);
+                                                    setFieldErrors({});
+                                                }}
+                                            >
+                                                <option value="ollama">
+                                                    {t('ask.provider_ollama')}
+                                                </option>
+                                                <option
+                                                    value="groq"
+                                                    disabled={
+                                                        !configuration.groq_available
+                                                    }
+                                                >
+                                                    {t('ask.provider_groq')}
+                                                    {!configuration.groq_available &&
+                                                        ' · ' +
+                                                            t(
+                                                                'ask.groq_unavailable',
+                                                            )}
+                                                </option>
+                                            </select>
+                                            <InputError
+                                                message={
+                                                    fieldErrors.provider?.[0]
+                                                }
+                                            />
+                                        </div>
+                                        <div className="space-y-2">
                                             <Label htmlFor="model">
                                                 {t('ask.model')}
                                             </Label>
@@ -564,6 +659,7 @@ export default function AskIndex({
                                                 className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                                                 value={model}
                                                 onChange={(event) => {
+                                                    setConsent(null);
                                                     setModel(
                                                         event.target.value,
                                                     );
@@ -579,16 +675,33 @@ export default function AskIndex({
                                                     submitting || retryAvailable
                                                 }
                                             >
-                                                {configuration.models.map(
-                                                    (item) => (
+                                                {configuration.models
+                                                    .filter(
+                                                        (item) =>
+                                                            item.provider ===
+                                                            provider,
+                                                    )
+                                                    .map((item) => (
                                                         <option
                                                             key={item.id}
                                                             value={item.id}
+                                                            disabled={
+                                                                !item.available
+                                                            }
                                                         >
                                                             {item.name}
+                                                            {item.preview &&
+                                                                ' · ' +
+                                                                    t(
+                                                                        'ask.groq_preview',
+                                                                    )}
+                                                            {!item.available &&
+                                                                ' · ' +
+                                                                    t(
+                                                                        'ask.groq_unavailable',
+                                                                    )}
                                                         </option>
-                                                    ),
-                                                )}
+                                                    ))}
                                             </select>
                                             {selectedModel && (
                                                 <p className="text-xs text-muted-foreground">
@@ -596,6 +709,51 @@ export default function AskIndex({
                                                         selectedModel.description_key,
                                                     )}
                                                 </p>
+                                            )}
+                                            {selectedModel?.provider ===
+                                                'groq' && (
+                                                <dl className="grid grid-cols-[1fr_auto] gap-x-2 text-xs text-muted-foreground">
+                                                    <dt>
+                                                        {t(
+                                                            'ask.groq_native_parameters',
+                                                        )}
+                                                    </dt>
+                                                    <dd>
+                                                        {selectedModel.parameter_count?.toLocaleString()}
+                                                    </dd>
+                                                    <dt>
+                                                        {t(
+                                                            'ask.groq_native_context',
+                                                        )}
+                                                    </dt>
+                                                    <dd>
+                                                        {selectedModel.native_context?.toLocaleString()}
+                                                    </dd>
+                                                    <dt>
+                                                        {t(
+                                                            'ask.groq_native_output',
+                                                        )}
+                                                    </dt>
+                                                    <dd>
+                                                        {selectedModel.native_output?.toLocaleString()}
+                                                    </dd>
+                                                    <dt>
+                                                        {t(
+                                                            'ask.groq_source_limit',
+                                                        )}
+                                                    </dt>
+                                                    <dd>
+                                                        {selectedModel.configured_limits.source_context_tokens.toLocaleString()}
+                                                    </dd>
+                                                    <dt>
+                                                        {t(
+                                                            'ask.groq_answer_limit',
+                                                        )}
+                                                    </dt>
+                                                    <dd>
+                                                        {selectedModel.configured_limits.max_output_tokens.toLocaleString()}
+                                                    </dd>
+                                                </dl>
                                             )}
                                             <InputError
                                                 message={fieldErrors.model?.[0]}
@@ -622,6 +780,7 @@ export default function AskIndex({
                                                     className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                                                     value={method}
                                                     onChange={(event) => {
+                                                        setConsent(null);
                                                         setMethod(
                                                             event.target.value,
                                                         );
@@ -671,6 +830,7 @@ export default function AskIndex({
                                                 maxLength={4000}
                                                 value={question}
                                                 onChange={(event) => {
+                                                    setConsent(null);
                                                     setQuestion(
                                                         event.target.value,
                                                     );
@@ -699,6 +859,65 @@ export default function AskIndex({
                                                 {question.length}/4000
                                             </p>
                                         </div>
+                                        {provider === 'groq' && (
+                                            <div className="space-y-2 rounded-md border p-3 text-sm">
+                                                <p
+                                                    id="cloud-policy"
+                                                    className="text-muted-foreground"
+                                                >
+                                                    {t('ask.groq_policy')}{' '}
+                                                    <a
+                                                        className="underline"
+                                                        href="https://console.groq.com/docs/your-data"
+                                                        target="_blank"
+                                                        rel="noreferrer"
+                                                    >
+                                                        {t(
+                                                            'ask.groq_policy_link',
+                                                        )}
+                                                    </a>
+                                                </p>
+                                                <label className="flex items-start gap-2">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="mt-1 size-4 shrink-0 accent-primary"
+                                                        aria-describedby="cloud-policy"
+                                                        checked={
+                                                            consentScope !==
+                                                                null &&
+                                                            consent ===
+                                                                consentScope
+                                                        }
+                                                        disabled={
+                                                            submitting ||
+                                                            retryAvailable
+                                                        }
+                                                        onChange={(event) => {
+                                                            setConsent(
+                                                                event.target
+                                                                    .checked
+                                                                    ? consentScope
+                                                                    : null,
+                                                            );
+                                                            setFieldErrors(
+                                                                (errors) => ({
+                                                                    ...errors,
+                                                                    external_consent:
+                                                                        [],
+                                                                }),
+                                                            );
+                                                        }}
+                                                    />
+                                                    {t('ask.groq_consent')}
+                                                </label>
+                                                <InputError
+                                                    message={
+                                                        fieldErrors
+                                                            .external_consent?.[0]
+                                                    }
+                                                />
+                                            </div>
+                                        )}
                                         {retryAvailable ? (
                                             <div className="space-y-2">
                                                 <p className="text-xs text-muted-foreground">
@@ -727,6 +946,7 @@ export default function AskIndex({
                                                             false,
                                                         );
                                                         setError('');
+                                                        setConsent(null);
                                                     }}
                                                 >
                                                     {t('ask.start_new')}
@@ -738,7 +958,14 @@ export default function AskIndex({
                                                 onClick={() => void submit()}
                                                 disabled={
                                                     submitting ||
-                                                    !revisions.length
+                                                    !revisions.length ||
+                                                    (provider === 'groq' &&
+                                                        (!configuration.groq_available ||
+                                                            consentScope ===
+                                                                null ||
+                                                            consent !==
+                                                                consentScope ||
+                                                            !selectedModel?.available))
                                                 }
                                             >
                                                 {submitting && <Spinner />}
@@ -804,6 +1031,13 @@ export default function AskIndex({
                                             <span className="mt-1 block text-xs break-all text-muted-foreground">
                                                 {item.revision}
                                             </span>
+                                            <span className="block text-xs break-words text-muted-foreground">
+                                                {t(
+                                                    'ask.provider_' +
+                                                        item.provider,
+                                                )}{' '}
+                                                · {item.model}
+                                            </span>
                                         </button>
                                     ))
                                 )}
@@ -866,6 +1100,33 @@ export default function AskIndex({
                                                         {detail.model}
                                                     </dd>
                                                 </div>
+                                                <div>
+                                                    <dt className="text-muted-foreground">
+                                                        {t('ask.provider')}
+                                                    </dt>
+                                                    <dd>
+                                                        {t(
+                                                            'ask.provider_' +
+                                                                detail.provider,
+                                                        )}
+                                                    </dd>
+                                                </div>
+                                                {detail.returned_model &&
+                                                    detail.returned_model !==
+                                                        detail.model && (
+                                                        <div>
+                                                            <dt className="text-muted-foreground">
+                                                                {t(
+                                                                    'ask.groq_assumed_provider',
+                                                                )}
+                                                            </dt>
+                                                            <dd className="font-mono text-xs break-all">
+                                                                {
+                                                                    detail.returned_model
+                                                                }
+                                                            </dd>
+                                                        </div>
+                                                    )}
                                                 <div>
                                                     <dt className="text-muted-foreground">
                                                         {t('ask.retrieval')}
@@ -990,6 +1251,13 @@ export default function AskIndex({
                                                         t('ask.output_tokens'),
                                                         detail.metrics
                                                             .actual_output_tokens,
+                                                    ],
+                                                    [
+                                                        t(
+                                                            'ask.groq_total_tokens',
+                                                        ),
+                                                        detail.metrics
+                                                            .actual_total_tokens,
                                                     ],
                                                     [
                                                         t(

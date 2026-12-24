@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\AskCodeAtlas\GenerateRepositoryAnswer;
 use App\CodeChunking\BuildRevisionChunks;
+use App\Inference\GenerationException;
 use App\Models\ProjectRevision;
 use App\Models\RepositoryQuestion;
 use Illuminate\Bus\Queueable;
@@ -68,13 +69,8 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             // This service reads and verifies the immutable snapshot; it never scans the live project source.
             $chunks->ensurePrepared($revision->id);
             $question->forceFill(['status' => 'running', 'heartbeat_at' => now()])->save();
-            $attempt = $inference->handle($revision->id, $question->question, $question->retrieval_method, $question->requested_model);
+            $attempt = $inference->handle($question);
             $context = $attempt['context'];
-            if (($context['revision_fingerprint'] ?? null) !== $question->revision_fingerprint
-                || ($context['revision_id'] ?? null) !== $revision->id
-                || ($context['question'] ?? null) !== $question->question) {
-                throw new \RuntimeException('Inference provenance did not match the selected repository revision.');
-            }
 
             $selected = $this->safeChunks($context['selected_chunks']);
             $evidence = [
@@ -90,6 +86,8 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
                     'status' => $status,
                     'completion_status' => $status,
                     'safe_error' => $failure->userMessage,
+                    'error_code' => $failure->kind,
+                    ...($question->requested_provider === 'groq' ? ['inference_wall_ms' => $failure->inferenceWallMs] : []),
                     'heartbeat_at' => now(),
                     'completed_at' => now(),
                 ])->save();
@@ -99,19 +97,30 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             $result = $attempt['result'];
             assert($result !== null);
             $status = $result->completion === 'complete' ? 'completed' : 'incomplete';
+            $error = $status === 'completed' || $question->requested_provider !== 'groq' ? null : match (true) {
+                $result->text === '' => 'empty_answer',
+                $result->completion === 'truncated' => 'truncated',
+                default => 'unknown_completion',
+            };
             $question->forceFill($evidence + [
-                'answer' => $result->text,
+                'answer' => $result->text === '' && $question->requested_provider === 'groq' ? null : $result->text,
+                'returned_model' => $result->returnedModel,
                 'actual_input_tokens' => $result->inputTokens,
                 'actual_output_tokens' => $result->outputTokens,
+                'actual_total_tokens' => $result->totalTokens,
                 'inference_duration_ns' => $result->nativeDurationNs,
                 'inference_wall_ms' => $result->inferenceWallMs,
                 'completion_status' => $result->completion,
                 'stop_reason' => $result->stopReason,
                 'status' => $status,
+                'error_code' => $error,
                 'safe_error' => $status === 'completed' ? null : 'The model stopped before completing its answer.',
                 'heartbeat_at' => now(),
                 'completed_at' => now(),
             ])->save();
+        } catch (GenerationException $failure) {
+            $question->forceFill(['status' => 'failed', 'completion_status' => 'failed', 'error_code' => $failure->kind,
+                'safe_error' => $failure->userMessage, 'heartbeat_at' => now(), 'completed_at' => now()])->save();
         } catch (LockTimeoutException) {
             $question->forceFill(['status' => 'queued', 'started_at' => null, 'heartbeat_at' => now()])->save();
             if ($this->attempts() < 8) {

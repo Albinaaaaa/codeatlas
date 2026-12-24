@@ -4,10 +4,12 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Carbon;
 
 /**
  * @property list<array{source: string, content: string}>|null $source_context
  * @property list<array<string, mixed>>|null $source_chunks
+ * @property Carbon|null $consented_at
  */
 class RepositoryQuestion extends Model
 {
@@ -20,7 +22,26 @@ class RepositoryQuestion extends Model
         'estimated_prompt_tokens', 'actual_input_tokens', 'actual_output_tokens', 'inference_duration_ns',
         'inference_wall_ms', 'completion_status', 'stop_reason', 'safe_error', 'idempotency_key', 'request_sha256',
         'queued_at', 'started_at', 'heartbeat_at', 'completed_at',
+        'requested_provider', 'returned_model', 'model_profile_version', 'error_code',
+        'consent_version', 'consented_at', 'actual_total_tokens',
     ];
+
+    public function fingerprint(): string
+    {
+        return self::requestFingerprint($this->user_id, $this->project_id, $this->project_revision_id,
+            $this->question, $this->requested_model, $this->retrieval_method, $this->requested_provider, $this->consent_version);
+    }
+
+    public static function requestFingerprint(int $userId, int $projectId, int $revisionId, #[\SensitiveParameter] string $question,
+        string $model, string $method, ?string $provider, ?string $consentVersion): string
+    {
+        $data = ['revision_id' => $revisionId, 'question' => $question, 'model' => $model, 'retrieval_method' => $method];
+        if ($provider !== null) {
+            $data += ['provider' => $provider, 'user_id' => $userId, 'project_id' => $projectId, 'consent_version' => $consentVersion];
+        }
+
+        return hash_hmac('sha256', json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), (string) config('app.key'));
+    }
 
     /** @return BelongsTo<User, $this> */
     public function user(): BelongsTo
@@ -52,9 +73,11 @@ class RepositoryQuestion extends Model
             'started_at' => 'datetime',
             'heartbeat_at' => 'datetime',
             'completed_at' => 'datetime',
+            'consented_at' => 'datetime',
             'estimated_prompt_tokens' => 'integer',
             'actual_input_tokens' => 'integer',
             'actual_output_tokens' => 'integer',
+            'actual_total_tokens' => 'integer',
             'inference_duration_ns' => 'integer',
             'inference_wall_ms' => 'decimal:3',
         ];

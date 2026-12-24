@@ -18,6 +18,20 @@ return [
         'interactive_lock_wait_seconds' => (int) env('OLLAMA_INTERACTIVE_LOCK_WAIT_SECONDS', 15),
     ],
 
+    'groq' => [
+        'enabled' => (bool) env('GROQ_ENABLED', false),
+        'allow_all' => (bool) env('GROQ_ALLOW_ALL', false),
+        'key' => env('GROQ_API_KEY'),
+        'preview_enabled' => (bool) env('GROQ_QWEN_PREVIEW_ENABLED', false),
+        'user_ids' => array_map('trim', explode(',', (string) env('GROQ_PILOT_USER_IDS', ''))),
+        'project_ids' => array_map('trim', explode(',', (string) env('GROQ_PILOT_PROJECT_IDS', ''))),
+        'connect_timeout_seconds' => (int) env('GROQ_CONNECT_TIMEOUT_SECONDS', 5),
+        'timeout_seconds' => (int) env('GROQ_TIMEOUT_SECONDS', 60),
+        'user_daily_requests' => (int) env('GROQ_USER_DAILY_REQUESTS', 10),
+        'global_daily_requests' => (int) env('GROQ_GLOBAL_DAILY_REQUESTS', 20),
+        'global_daily_reserved_tokens' => (int) env('GROQ_GLOBAL_DAILY_RESERVED_TOKENS', 140000),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Third Party Services
