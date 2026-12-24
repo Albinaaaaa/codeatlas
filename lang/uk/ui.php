@@ -2,6 +2,7 @@
 
 return [
     'ask' => [
+        'keyword_version' => 'Версія пошуку за словами :version',
         'provider' => 'Провайдер ШІ',
         'provider_ollama' => 'Ollama — локально',
         'provider_groq' => 'Groq — хмара',

@@ -181,6 +181,29 @@ final class GroqQuestionTest extends TestCase
         return [[false], [true]];
     }
 
+    public function test_keyword_v2_runs_on_a_historical_revision_with_groq(): void
+    {
+        $revision = $this->researchFixture()['revision'];
+        $project = $revision->project;
+        $this->syntheticRevision($project, 'function differentActiveRevision(): int { return 41; }');
+        $this->enable($project);
+        config(['codeatlas.ask.keyword_v2' => true]);
+        $url = "/projects/{$project->id}/revisions/{$revision->id}/ask";
+        $payload = ['retrieval_method' => 'keyword', 'question' => 'answer.php'] + $this->payload($revision);
+        $this->actingAs($project->owner)->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 2);
+
+        Http::fake([GroqGenerationProvider::URL => $this->answer()]);
+        $question = RepositoryQuestion::query()->sole();
+        $this->process($question);
+        Http::assertSentCount(1);
+        $this->getJson("$url/{$question->public_id}")->assertOk()
+            ->assertJsonPath('status', 'completed')->assertJsonPath('retrieval_version', 2)
+            ->assertJsonPath('revision', $revision->identifier);
+        $source = $question->refresh()->source_chunks[0];
+        $this->assertSame($revision->id, $source['revision_id']);
+        $this->assertStringStartsWith('keyword v2: ', $source['reason']);
+    }
+
     #[DataProvider('preflightFailures')]
     public function test_worker_checks_current_authorization_consent_and_prompt(string $scenario, string $expected): void
     {

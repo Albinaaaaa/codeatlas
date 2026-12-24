@@ -462,6 +462,7 @@ class RepositoryQuestionTest extends TestCase
         Queue::fake();
         config([
             'thesis.models' => ['research-only'],
+            'codeatlas.ask.keyword_v2' => true,
             'thesis.context_window_tokens' => 4096,
             'thesis.context_token_budget' => 1024,
             'thesis.max_output_tokens' => 64,
@@ -516,7 +517,41 @@ class RepositoryQuestionTest extends TestCase
             && $request['options']['num_ctx'] === 4096 && $request['options']['num_predict'] === 64);
         $this->getJson('/projects/'.$project->id.'/ask/'.$legacy->public_id)->assertOk()
             ->assertJsonPath('model', $payload['model'])->assertJsonPath('answer', 'Legacy answer.')
+            ->assertJsonPath('retrieval_version', 1)
             ->assertJsonPath('status', 'completed')->assertJsonPath('metrics.actual_input_tokens', null);
+    }
+
+    public function test_keyword_version_is_pinned_when_the_flag_changes_before_processing_or_replay(): void
+    {
+        $revision = $this->researchFixture()['revision'];
+        $project = $revision->project;
+        $url = "/projects/{$project->id}/ask";
+        $this->actingAs($project->owner);
+        Queue::fake();
+        config(['services.ollama.lock_store' => 'array', 'codeatlas.ask.keyword_v2' => false]);
+        $payload = ['retrieval_method' => 'keyword', 'question' => 'answer.php'] + $this->payload($revision->id);
+        $v1 = $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 1)->json('id');
+
+        config(['codeatlas.ask.keyword_v2' => true]);
+        $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('id', $v1);
+        $second = ['idempotency_key' => (string) Str::uuid()] + $payload;
+        $v2 = $this->postJson($url, $second)->assertAccepted()->assertJsonPath('retrieval_version', 2)->json('id');
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 2);
+
+        Http::fake([
+            '*/api/show' => Http::response(['template' => '{{ .Prompt }}', 'model_info' => ['qwen2.context_length' => 8192]]),
+            '*/api/generate' => Http::response(['model' => $payload['model'], 'done' => true, 'done_reason' => 'stop', 'response' => 'Answer.']),
+        ]);
+        $first = RepositoryQuestion::query()->where('public_id', $v1)->sole();
+        app()->call([new AnswerRepositoryQuestionJob($first->id), 'handle']);
+        $this->assertStringStartsWith('keyword: ', $first->refresh()->source_chunks[0]['reason']);
+
+        config(['codeatlas.ask.keyword_v2' => false]);
+        $this->postJson($url, $second)->assertAccepted()->assertJsonPath('id', $v2)->assertJsonPath('retrieval_version', 2);
+        $latest = RepositoryQuestion::query()->where('public_id', $v2)->sole();
+        app()->call([new AnswerRepositoryQuestionJob($latest->id), 'handle']);
+        $this->assertStringStartsWith('keyword v2: ', $latest->refresh()->source_chunks[0]['reason']);
+        $this->getJson("$url/$v2")->assertOk()->assertJsonPath('retrieval_version', 2);
     }
 
     /** @return array<string, mixed> */

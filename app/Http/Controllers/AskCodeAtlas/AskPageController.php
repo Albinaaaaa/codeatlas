@@ -8,6 +8,7 @@ use App\AskCodeAtlas\ProductModelCatalog;
 use App\Http\Controllers\Controller;
 use App\Models\Project;
 use App\Models\ProjectRevision;
+use App\Models\RepositoryQuestion;
 use App\Models\User;
 use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
@@ -44,6 +45,7 @@ class AskPageController extends Controller
                 'default_model' => $catalog->defaultId(),
                 'methods' => $methods,
                 'default_retrieval_method' => $defaultMethod,
+                'keyword_retrieval_version' => RepositoryQuestion::configuredRetrievalVersion('keyword'),
             ],
             'endpoints' => [
                 'history' => $revision ? route('projects.revisions.ask.history', [$project, $revision]) : route('projects.ask.history', $project),

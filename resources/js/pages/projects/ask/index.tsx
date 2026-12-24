@@ -23,6 +23,7 @@ type HistoryQuestion = {
     provider: AskProvider;
     returned_model?: string | null;
     retrieval_method: string;
+    retrieval_version: number;
     status: Status;
     revision: string;
     created_at: string | null;
@@ -82,6 +83,7 @@ type Props = {
         default_model: string;
         methods: string[];
         default_retrieval_method: string;
+        keyword_retrieval_version: number;
     };
     endpoints: { history: string; store: string; detail: string };
 };
@@ -811,6 +813,18 @@ export default function AskIndex({
                                                         ),
                                                     )}
                                                 </select>
+                                                {method === 'keyword' && (
+                                                    <p className="text-xs text-muted-foreground">
+                                                        {t(
+                                                            'ask.keyword_version',
+                                                            {
+                                                                version: String(
+                                                                    configuration.keyword_retrieval_version,
+                                                                ),
+                                                            },
+                                                        )}
+                                                    </p>
+                                                )}
                                                 <InputError
                                                     id="retrieval-method-error"
                                                     message={
@@ -1134,6 +1148,20 @@ export default function AskIndex({
                                                     <dd>
                                                         {t(
                                                             `ask.methods.${detail.retrieval_method}`,
+                                                        )}
+                                                        {detail.retrieval_method ===
+                                                            'keyword' && (
+                                                            <span className="block text-xs text-muted-foreground">
+                                                                {t(
+                                                                    'ask.keyword_version',
+                                                                    {
+                                                                        version:
+                                                                            String(
+                                                                                detail.retrieval_version,
+                                                                            ),
+                                                                    },
+                                                                )}
+                                                            </span>
                                                         )}
                                                     </dd>
                                                 </div>

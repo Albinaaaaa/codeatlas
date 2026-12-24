@@ -2,6 +2,7 @@
 
 return [
     'ask' => [
+        'keyword_version' => 'Keyword version :version',
         'provider' => 'AI provider',
         'provider_ollama' => 'Ollama — Local',
         'provider_groq' => 'Groq — Cloud',

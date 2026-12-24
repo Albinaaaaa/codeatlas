@@ -23,8 +23,18 @@ class RepositoryQuestion extends Model
         'inference_wall_ms', 'completion_status', 'stop_reason', 'safe_error', 'idempotency_key', 'request_sha256',
         'queued_at', 'started_at', 'heartbeat_at', 'completed_at',
         'requested_provider', 'returned_model', 'model_profile_version', 'error_code',
-        'consent_version', 'consented_at', 'actual_total_tokens',
+        'consent_version', 'consented_at', 'actual_total_tokens', 'retrieval_version',
     ];
+
+    public static function configuredRetrievalVersion(string $method): int
+    {
+        return $method === 'keyword' && config('codeatlas.ask.keyword_v2') === true ? 2 : 1;
+    }
+
+    public function retrievalVersion(): int
+    {
+        return $this->retrieval_version ?? 1;
+    }
 
     public function fingerprint(): string
     {
@@ -78,6 +88,7 @@ class RepositoryQuestion extends Model
             'actual_input_tokens' => 'integer',
             'actual_output_tokens' => 'integer',
             'actual_total_tokens' => 'integer',
+            'retrieval_version' => 'integer',
             'inference_duration_ns' => 'integer',
             'inference_wall_ms' => 'decimal:3',
         ];

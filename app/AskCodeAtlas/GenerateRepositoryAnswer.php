@@ -2,6 +2,7 @@
 
 namespace App\AskCodeAtlas;
 
+use App\CodeRetrieval\ProductKeywordRetrieval;
 use App\ContextBuilding\BuildContext;
 use App\ContextBuilding\ContextBudgetExceeded;
 use App\ContextBuilding\ContextProfile;
@@ -20,6 +21,7 @@ final readonly class GenerateRepositoryAnswer
         private ProductModelCatalog $catalog,
         private GenerationProviderResolver $providers,
         private GroqPilot $pilot,
+        private ProductKeywordRetrieval $keywordV2,
     ) {}
 
     /** @return array{context:array<string,mixed>,result:GenerationResult|null,error:GenerationException|null} */
@@ -46,7 +48,8 @@ final readonly class GenerateRepositoryAnswer
         $profile = $cloud ? $this->pilot->profile() : ContextProfile::fromThesis();
         try {
             $context = $this->builder->buildForProfile($question->project_revision_id, $question->question,
-                $question->retrieval_method, $model['model'], $profile);
+                $question->retrieval_method, $model['model'], $profile,
+                keywordOverride: $question->retrievalVersion() === 2 ? $this->keywordV2 : null);
         } catch (ContextBudgetExceeded $failure) {
             throw $cloud ? GroqGenerationProvider::failure('context_limit') : $failure;
         }

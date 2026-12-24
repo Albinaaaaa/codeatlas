@@ -15,6 +15,7 @@ return [
 
     'ask' => [
         'default_retrieval_method' => 'keyword',
+        'keyword_v2' => (bool) env('CODEATLAS_ASK_KEYWORD_V2', false),
     ],
 
     'repository_scan' => [

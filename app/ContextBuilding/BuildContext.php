@@ -4,6 +4,7 @@ namespace App\ContextBuilding;
 
 use App\CodeRetrieval\BaselineRetrieval;
 use App\CodeRetrieval\KeywordRetrieval;
+use App\CodeRetrieval\RetrievalStrategy;
 use App\CodeRetrieval\RevisionChunks;
 use App\CodeRetrieval\StructureAwareRetrieval;
 use App\Models\CodeChunk;
@@ -34,7 +35,7 @@ final class BuildContext
     }
 
     /** @return array<string,mixed> */
-    public function buildForProfile(int $revisionId, string $question, string $method, string $model, ContextProfile $profile, ?int $budget = null): array
+    public function buildForProfile(int $revisionId, string $question, string $method, string $model, ContextProfile $profile, ?int $budget = null, ?RetrievalStrategy $keywordOverride = null): array
     {
         if ($revisionId < 1 || trim($question) === '' || ! mb_check_encoding($question, 'UTF-8')) {
             throw new InvalidArgumentException('A positive revision ID and a non-empty UTF-8 question are required.');
@@ -44,7 +45,7 @@ final class BuildContext
             throw new InvalidArgumentException('Project revision does not exist.');
         }
         $strategy = match ($method) {
-            'baseline' => $this->baseline, 'keyword' => $this->keyword, 'structure_aware' => $this->structure,
+            'baseline' => $this->baseline, 'keyword' => $keywordOverride ?? $this->keyword, 'structure_aware' => $this->structure,
             default => throw new InvalidArgumentException('Supported methods: baseline, keyword, structure_aware.'),
         };
         $configuredBudget = $profile->sourceBudget;
