@@ -2,6 +2,7 @@
 
 namespace App\CodeRetrieval;
 
+use App\CodeChunking\ChunkingProfile;
 use App\Models\CodeChunk;
 
 /**
@@ -14,10 +15,10 @@ final class KeywordRetrieval implements RetrievalStrategy
     public function __construct(private readonly RevisionChunks $chunks) {}
 
     /** @return list<Candidate> */
-    public function retrieve(int $revisionId, string $question): array
+    public function retrieve(int $revisionId, string $question, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
     {
         $result = [];
-        foreach ($this->matches($this->chunks->load($revisionId, $question), $question) as $match) {
+        foreach ($this->matches($this->chunks->load($revisionId, $question, $profile), $question) as $match) {
             $result[] = $this->chunks->candidate($match['chunk'], count($result) + 1, $match['score'], 'keyword: '.implode(', ', $match['terms']));
         }
 

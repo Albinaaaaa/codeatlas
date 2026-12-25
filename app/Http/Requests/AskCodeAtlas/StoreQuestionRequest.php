@@ -37,7 +37,7 @@ class StoreQuestionRequest extends FormRequest
             'provider' => ['sometimes', 'required', 'string', Rule::in(['ollama', 'groq'])],
             'external_consent' => ['sometimes', 'boolean:strict'],
             'consent_version' => ['sometimes', 'string', 'max:40'],
-            'retrieval_method' => ['required', 'string', Rule::in(config('thesis.methods', []))],
+            'retrieval_method' => ['required', 'string', Rule::in([...config('thesis.methods', []), 'smart'])],
             'idempotency_key' => ['required', 'uuid'],
         ];
     }

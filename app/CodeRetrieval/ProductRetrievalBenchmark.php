@@ -3,7 +3,7 @@
 namespace App\CodeRetrieval;
 
 use App\CodeChunking\BuildRevisionChunks;
-use App\CodeChunking\PhpCodeChunker;
+use App\CodeChunking\ChunkingProfile;
 use App\ContextBuilding\BuildContext;
 use App\ContextBuilding\ContextProfile;
 use App\Models\IndexRun;
@@ -30,10 +30,11 @@ final readonly class ProductRetrievalBenchmark
         private KeywordRetrieval $keyword,
         private StructureAwareRetrieval $structure,
         private ProductKeywordRetrieval $keywordV2,
+        private SmartRetrieval $smart,
     ) {}
 
     /** @return array<string,mixed> */
-    public function run(string $subset, string $applicationRevision, bool $includeTrace): array
+    public function run(string $subset, string $applicationRevision, bool $includeTrace, bool $compareChunking = false, bool $workflow = false): array
     {
         $fixtures = base_path('tests/Fixtures/ProductRetrieval');
         $temporary = sys_get_temp_dir().'/codeatlas-retrieval-'.Str::uuid();
@@ -44,7 +45,7 @@ final readonly class ProductRetrievalBenchmark
         Storage::set('repository_snapshots', Storage::build(['driver' => 'local', 'root' => $temporary.'/snapshots']));
         DB::beginTransaction();
         try {
-            return $this->evaluate($fixtures, $temporary, $subset, $applicationRevision, $includeTrace);
+            return $this->evaluate($fixtures, $temporary, $subset, $applicationRevision, $includeTrace, $compareChunking, $workflow);
         } finally {
             DB::rollBack();
             Storage::set('repository_snapshots', $disk);
@@ -54,13 +55,17 @@ final readonly class ProductRetrievalBenchmark
     }
 
     /** @return array<string,mixed> */
-    private function evaluate(string $fixtures, string $temporary, string $subset, string $applicationRevision, bool $includeTrace): array
+    private function evaluate(string $fixtures, string $temporary, string $subset, string $applicationRevision, bool $includeTrace, bool $compareChunking, bool $workflow): array
     {
-        $roots = ['orders' => base_path('tests/Fixtures/Repositories/laravel-orders'), 'synthetic' => $temporary.'/synthetic'];
-        foreach (require $fixtures.'/synthetic.php' as $path => $source) {
-            $file = $roots['synthetic'].'/'.$path;
-            File::ensureDirectoryExists(dirname($file));
-            File::put($file, $source);
+        $roots = $workflow ? [] : ['orders' => base_path('tests/Fixtures/Repositories/laravel-orders')];
+        $sources = $workflow ? require $fixtures.'/workflow-repositories.php' : ['synthetic' => require $fixtures.'/synthetic.php'];
+        foreach ($sources as $repository => $files) {
+            $roots[$repository] = $temporary.'/'.$repository;
+            foreach ($files as $path => $source) {
+                $file = $roots[$repository].'/'.$path;
+                File::ensureDirectoryExists(dirname($file));
+                File::put($file, $source);
+            }
         }
         $audit = json_decode(File::get($fixtures.'/audit-baseline.json'), true, flags: JSON_THROW_ON_ERROR);
         $configuration = require $fixtures.'/profiles.php';
@@ -72,9 +77,15 @@ final readonly class ProductRetrievalBenchmark
                 'BaselineRetrieval.php', 'KeywordRetrieval.php', 'StructureAwareRetrieval.php', 'ProductKeywordRetrieval.php', 'ProductKeywordQuery.php',
             ]),
             'strategy_versions' => ['baseline' => 1, 'keyword' => 1, 'structure_aware' => 1, 'keyword_v2' => 2],
-            'chunk_version' => PhpCodeChunker::VERSION,
+            'chunk_version' => ChunkingProfile::PhpLines->value,
             'audit_mismatches' => [],
         ];
+        if ($workflow) {
+            $result['dataset'] = 'workflow-v1';
+            $result['strategy_versions'] = ['keyword_v2' => 2, 'smart' => SmartRetrieval::VERSION];
+            $result['fixture_versions'] = $this->fileHashes($fixtures, ['workflow-v1.php', 'workflow-repositories.php', 'profiles.php']);
+            $result['algorithm_sha256'] += $this->fileHashes(app_path('CodeRetrieval'), ['SmartRetrieval.php', 'UnderstandProductQuery.php', 'SmartEvidence.php']);
+        }
         $revisions = [];
         foreach ($roots as $name => $root) {
             $project = User::factory()->create()->projects()->create(['name' => 'Retrieval benchmark', 'slug' => 'retrieval-'.$name.'-'.Str::random(10)]);
@@ -87,14 +98,28 @@ final readonly class ProductRetrievalBenchmark
             $run->project()->associate($project);
             $revision->indexRuns()->save($run);
             $this->chunks->ensurePrepared($revision->id);
+            if ($compareChunking) {
+                $this->chunks->ensurePrepared($revision->id, ChunkingProfile::ProductSource);
+            }
             $revisions[$name] = $revision->id;
             $result['fixtures'][$name] = $snapshot->fingerprint;
-            if ($snapshot->fingerprint !== $audit['fixtures'][$name]) {
+            if (! $workflow && $snapshot->fingerprint !== $audit['fixtures'][$name]) {
                 $result['audit_mismatches'][] = "$name/snapshot";
             }
         }
 
+        if ($workflow) {
+            return $this->evaluateWorkflows($fixtures, $roots, $revisions, $configuration, $result, $includeTrace);
+        }
+
         $strategies = ['baseline' => $this->baseline, 'keyword' => $this->keyword, 'structure_aware' => $this->structure, 'keyword_v2' => $this->keywordV2];
+        $productMethod = 'keyword_v2_product_chunks';
+        if ($compareChunking) {
+            $strategies[$productMethod] = $this->keywordV2;
+            $result['strategy_versions'][$productMethod] = 2;
+            $result['chunking_profiles'][$productMethod] = ChunkingProfile::ProductSource->value;
+            $result['chunking_algorithm_sha256'] = $this->fileHashes(app_path('CodeChunking'), ['PhpCodeChunker.php', 'ProductSourceChunker.php']);
+        }
         $groups = [];
         foreach ($subset === 'all' ? ['diagnostic', 'evaluation'] : [$subset] as $set) {
             foreach (require $fixtures.'/'.$set.'.php' as $id => $item) {
@@ -110,7 +135,8 @@ final readonly class ProductRetrievalBenchmark
                 $tags = array_filter(['all', $language, $exact ? 'exact' : null,
                     count(array_unique(array_column($required, 0))) > 1 ? 'cross_file' : null, $required === [] ? 'no_evidence' : null]);
                 foreach ($strategies as $method => $strategy) {
-                    $retrieve = fn () => $strategy->retrieve($revisions[$corpus], $question);
+                    $chunking = $method === $productMethod ? ChunkingProfile::ProductSource : ChunkingProfile::PhpLines;
+                    $retrieve = fn () => $strategy->retrieve($revisions[$corpus], $question, $chunking);
                     [$candidates, $retrievalMs] = $this->sample($retrieve);
                     $original = $audit['cases'][$id][$method] ?? null;
                     if ($original !== null && $original['order'] !== self::signature($candidates, ['chunk_id', 'rank', 'score', 'reason'])) {
@@ -118,9 +144,9 @@ final readonly class ProductRetrievalBenchmark
                     }
                     foreach ($configuration['profiles'] as $profileName => [$model, $window, $output, $allowance, $protocol]) {
                         $profile = new ContextProfile(4096, $window, $output, 20, $allowance, $configuration['template'], '1.1.0', $protocol);
-                        $override = $method === 'keyword_v2' ? $this->keywordV2 : null;
+                        $override = $strategy === $this->keywordV2 ? $this->keywordV2 : null;
                         $build = fn () => $this->context->buildForProfile($revisions[$corpus], $question,
-                            $override === null ? $method : 'keyword', $model, $profile, keywordOverride: $override);
+                            $override === null ? $method : 'keyword', $model, $profile, keywordOverride: $override, chunkingProfile: $chunking);
                         [$context, $contextMs] = $this->sample($build);
                         $result['profiles'][$profileName] = $context['limits'] + [
                             'estimator' => $profile->estimator, 'prompt_version' => $profile->promptVersion, 'protocol_version' => $profile->protocolVersion,
@@ -156,6 +182,97 @@ final readonly class ProductRetrievalBenchmark
                 foreach ($methods as $method => $profiles) {
                     foreach ($profiles as $profile => $samples) {
                         $result['summary'][$set][$tag][$method][$profile] = $this->aggregate($samples);
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param  array<string,string>  $roots
+     * @param  array<string,int>  $revisions
+     * @param  array<string,mixed>  $configuration
+     * @param  array<string,mixed>  $result
+     * @return array<string,mixed>
+     */
+    private function evaluateWorkflows(string $fixtures, array $roots, array $revisions, array $configuration, array $result, bool $trace): array
+    {
+        $samples = [];
+        foreach (require $fixtures.'/workflow-v1.php' as $set => $cases) {
+            foreach ($cases as $id => [$repository, $question, $required, $group, $expected]) {
+                foreach ($required as [$path, $first, $last]) {
+                    $lines = file($roots[$repository].'/'.$path);
+                    if ($lines === false || $first < 1 || $last < $first || $last > count($lines)) {
+                        throw new RuntimeException('Workflow fixture has an invalid evidence range: '.$id);
+                    }
+                }
+                $revision = $revisions[$repository];
+                $chunking = ChunkingProfile::PhpLines;
+                $tags = ['all', $group, preg_match('/\p{Cyrillic}/u', $question) === 1 ? 'uk' : 'en'];
+                if (count(array_unique(array_column($required, 0))) > 1) {
+                    $tags[] = 'cross_file';
+                }
+                foreach (['keyword_v2', 'smart'] as $method) {
+                    $search = $method === 'smart'
+                        ? fn () => $this->smart->search($revision, $question, $chunking)
+                        : fn () => $this->keywordV2->retrieve($revision, $question, $chunking);
+                    [$retrieved, $time] = $this->sample($search);
+                    $candidates = $retrieved instanceof SmartEvidence ? $retrieved->candidates : $retrieved;
+                    foreach ($configuration['profiles'] as $name => [$model, $window, $output, $allowance, $protocol]) {
+                        $contextProfile = new ContextProfile(4096, $window, $output, 20, $allowance, $configuration['template'], '1.1.0', $protocol);
+                        $build = function () use ($search, $method, $revision, $question, $model, $contextProfile, $chunking): array {
+                            $evidence = $method === 'smart' ? $search() : null;
+
+                            return $this->context->buildForProfile($revision, $question, $method === 'smart' ? 'smart' : 'keyword', $model,
+                                $contextProfile, keywordOverride: $this->keywordV2, chunkingProfile: $chunking, preparedCandidates: $evidence?->candidates);
+                        };
+                        [$context, $elapsed] = $this->sample($build);
+                        DB::enableQueryLog();
+                        DB::flushQueryLog();
+                        try {
+                            $build();
+                            $queries = count(DB::getQueryLog());
+                        } finally {
+                            DB::disableQueryLog();
+                            DB::flushQueryLog();
+                        }
+                        $assessment = $retrieved instanceof SmartEvidence ? $retrieved->assess($context['selected_chunks']) : null;
+                        $sent = $assessment === null || $assessment['status'] === 'sufficient';
+                        $metrics = $this->measure($required, $candidates, $context, $time, $elapsed);
+                        $metrics += [
+                            'outbound_coverage' => $required === [] ? null : ($sent ? $metrics['context_coverage'] : 0),
+                            'outbound_complete' => (int) ($sent && $metrics['all_required'] === 1),
+                            'false_positive' => $expected === 'no_evidence' ? (int) ($sent && $context['selected_chunks'] !== []) : null,
+                            'correct_clarification' => $expected === 'ambiguous' ? (int) ($assessment !== null && $assessment['status'] === 'ambiguous') : null,
+                            'irrelevant_sorting' => array_any($required, fn ($row) => $row[0] === 'app/Http/Controllers/RecordController.php') ? null
+                                : (int) array_any($context['selected_chunks'], fn ($chunk) => in_array($chunk['path'], [
+                                    'app/Http/Controllers/RecordController.php', 'database/migrations/2026_01_02_000000_create_media_table.php',
+                                ], true)),
+                            'database_queries' => $queries,
+                        ];
+                        foreach ($tags as $tag) {
+                            $samples[$set][$tag][$method][$name][] = $metrics;
+                        }
+                        if ($trace) {
+                            $result['cases'][$id]['question'] = $question;
+                            $result['cases'][$id]['required'] = $required;
+                            $result['cases'][$id]['methods'][$method][$name] = ['candidates' => $candidates, 'selected' => $context['selected_chunks'],
+                                'excluded' => $context['rejected_chunks'], 'assessment' => $assessment, 'metrics' => $metrics,
+                                'ranking_rejections' => $retrieved instanceof SmartEvidence ? $retrieved->rejected : [],
+                                'query' => $retrieved instanceof SmartEvidence ? ['terms' => $retrieved->query->terms, 'scope' => $retrieved->query->scope,
+                                    'identifiers' => $retrieved->query->identifiers, 'categories' => $retrieved->categories] : null];
+                        }
+                    }
+                }
+            }
+        }
+        foreach ($samples as $set => $tags) {
+            foreach ($tags as $tag => $methods) {
+                foreach ($methods as $method => $profiles) {
+                    foreach ($profiles as $name => $metrics) {
+                        $result['summary'][$set][$tag][$method][$name] = $this->aggregate($metrics);
                     }
                 }
             }
@@ -257,7 +374,7 @@ final readonly class ProductRetrievalBenchmark
                 $summary[$metric.'_p95'] = $values[(int) ceil(0.95 * count($values)) - 1];
             } else {
                 $sum = array_sum($values);
-                $summary[$metric] = in_array($metric, ['all_required', 'no_match'], true) ? $sum
+                $summary[$metric] = in_array($metric, ['all_required', 'no_match', 'outbound_complete'], true) ? $sum
                     : ($values === [] ? null : $sum / count($values));
             }
         }

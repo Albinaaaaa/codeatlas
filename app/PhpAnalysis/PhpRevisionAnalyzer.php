@@ -106,8 +106,9 @@ final class PhpRevisionAnalyzer
             if (! $reuseSymbols) {
                 DB::table('code_symbols')->where('project_id', $projectId)->where('project_revision_id', $revisionId)->delete();
                 $metadata = $lockedRevision->getAttribute('metadata');
-                if (is_array($metadata) && array_key_exists('chunk_preparation', $metadata)) {
-                    unset($metadata['chunk_preparation']);
+                if (is_array($metadata) && (array_key_exists('chunk_preparation', $metadata)
+                    || array_key_exists('product_chunk_preparation', $metadata))) {
+                    unset($metadata['chunk_preparation'], $metadata['product_chunk_preparation']);
                     $lockedRevision->forceFill(['metadata' => $metadata])->save();
                 }
             }

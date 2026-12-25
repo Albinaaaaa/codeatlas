@@ -2,6 +2,7 @@
 
 namespace App\CodeRetrieval;
 
+use App\CodeChunking\ChunkingProfile;
 use App\Models\CodeChunk;
 use App\Models\ProjectRevision;
 use InvalidArgumentException;
@@ -10,7 +11,7 @@ use InvalidArgumentException;
 final class RevisionChunks
 {
     /** @return list<CodeChunk> */
-    public function load(int $revisionId, string $question): array
+    public function load(int $revisionId, string $question, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
     {
         if ($revisionId < 1 || trim($question) === '') {
             throw new InvalidArgumentException('A positive revision ID and a non-empty question are required.');
@@ -19,11 +20,16 @@ final class RevisionChunks
         if ($revision === null) {
             throw new InvalidArgumentException('Project revision does not exist.');
         }
+        $metadata = $revision->getAttribute('metadata');
+        if ($profile === ChunkingProfile::ProductSource && (! is_array($metadata) || ! isset($metadata['product_chunk_preparation']))) {
+            throw new InvalidArgumentException('The selected product chunking profile is not prepared.');
+        }
         $chunks = CodeChunk::query()->where('project_id', $revision->project_id)
             ->where('project_revision_id', $revision->id)
+            ->where('chunking_profile', $profile->value)
             ->select(['id', 'project_id', 'project_revision_id', 'code_file_id', 'code_symbol_id', 'content', 'start_line', 'end_line', 'metadata'])
             ->with(['codeFile', 'codeSymbol'])->get()->all();
-        if ($chunks === []) {
+        if ($chunks === [] && $profile === ChunkingProfile::PhpLines) {
             throw new InvalidArgumentException('Revision has no generated chunks. Run thesis:build-chunks explicitly first.');
         }
         $ordered = [];

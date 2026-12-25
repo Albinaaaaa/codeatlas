@@ -78,6 +78,24 @@ final class GroqQuestionTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_smart_retrieval_withholds_cloud_transport_even_with_consent(): void
+    {
+        $revision = $this->researchFixture()['revision'];
+        $project = $revision->project;
+        $this->enable($project);
+        config(['codeatlas.ask.smart_retrieval' => true]);
+        Http::preventStrayRequests();
+        Http::fake([GroqGenerationProvider::URL => $this->answer()]);
+        $url = "/projects/{$project->id}/ask";
+        $data = array_replace($this->payload($revision), ['question' => 'How does subscription billing work?', 'retrieval_method' => 'smart']);
+        $id = $this->actingAs($project->owner)->postJson($url, $data)->assertAccepted()->json('id');
+        $question = RepositoryQuestion::query()->where('public_id', $id)->sole();
+        app()->call([new AnswerRepositoryQuestionJob($question->id), 'handle']);
+        $this->getJson("$url/$id")->assertOk()->assertJsonPath('retrieval_evidence.status', 'no_evidence')
+            ->assertJsonPath('status', 'completed')->assertJsonPath('answer', null);
+        Http::assertNothingSent();
+    }
+
     public function test_allow_all_allows_each_owner_to_generate_in_their_own_project_with_consent(): void
     {
         $first = $this->researchFixture()['revision'];
@@ -181,27 +199,34 @@ final class GroqQuestionTest extends TestCase
         return [[false], [true]];
     }
 
-    public function test_keyword_v2_runs_on_a_historical_revision_with_groq(): void
+    #[DataProvider('historicalRetrievalMethods')]
+    public function test_product_retrieval_runs_on_a_historical_revision_with_groq(string $method, int $version): void
     {
         $revision = $this->researchFixture()['revision'];
         $project = $revision->project;
         $this->syntheticRevision($project, 'function differentActiveRevision(): int { return 41; }');
         $this->enable($project);
-        config(['codeatlas.ask.keyword_v2' => true]);
+        config(['codeatlas.ask.keyword_v2' => true, 'codeatlas.ask.smart_retrieval' => true, 'codeatlas.ask.product_chunking_v2' => $method === 'smart']);
         $url = "/projects/{$project->id}/revisions/{$revision->id}/ask";
-        $payload = ['retrieval_method' => 'keyword', 'question' => 'answer.php'] + $this->payload($revision);
-        $this->actingAs($project->owner)->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 2);
+        $payload = ['retrieval_method' => $method, 'question' => 'answer.php'] + $this->payload($revision);
+        $this->actingAs($project->owner)->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', $version);
 
         Http::fake([GroqGenerationProvider::URL => $this->answer()]);
         $question = RepositoryQuestion::query()->sole();
         $this->process($question);
         Http::assertSentCount(1);
         $this->getJson("$url/{$question->public_id}")->assertOk()
-            ->assertJsonPath('status', 'completed')->assertJsonPath('retrieval_version', 2)
+            ->assertJsonPath('status', 'completed')->assertJsonPath('retrieval_version', $version)
+            ->assertJsonPath('retrieval_evidence.status', $method === 'smart' ? 'sufficient' : null)
             ->assertJsonPath('revision', $revision->identifier);
         $source = $question->refresh()->source_chunks[0];
         $this->assertSame($revision->id, $source['revision_id']);
         $this->assertStringStartsWith('keyword v2: ', $source['reason']);
+    }
+
+    public static function historicalRetrievalMethods(): array
+    {
+        return [['keyword', 2], ['smart', 1]];
     }
 
     #[DataProvider('preflightFailures')]

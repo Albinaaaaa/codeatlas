@@ -25,6 +25,9 @@ class AskPageController extends Controller
         $cloudAvailable = $pilot->available($user->id, $project->id);
 
         $methods = config('thesis.methods', []);
+        if (config('codeatlas.ask.smart_retrieval') === true) {
+            $methods[] = 'smart';
+        }
         $defaultMethod = config('codeatlas.ask.default_retrieval_method');
         if (! is_string($defaultMethod) || ! in_array($defaultMethod, $methods, true)) {
             throw new LogicException('The Ask CodeAtlas default retrieval method must be supported.');
@@ -46,6 +49,7 @@ class AskPageController extends Controller
                 'methods' => $methods,
                 'default_retrieval_method' => $defaultMethod,
                 'keyword_retrieval_version' => RepositoryQuestion::configuredRetrievalVersion('keyword'),
+                'chunking_profile' => RepositoryQuestion::configuredChunkingProfile()->value,
             ],
             'endpoints' => [
                 'history' => $revision ? route('projects.revisions.ask.history', [$project, $revision]) : route('projects.ask.history', $project),

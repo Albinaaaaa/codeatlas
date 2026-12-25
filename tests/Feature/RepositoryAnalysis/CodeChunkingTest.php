@@ -3,8 +3,12 @@
 namespace Tests\Feature\RepositoryAnalysis;
 
 use App\CodeChunking\BuildRevisionChunks;
+use App\CodeChunking\ChunkingProfile;
 use App\CodeChunking\PhpCodeChunker;
+use App\CodeChunking\ProductSourceChunker;
+use App\CodeRetrieval\ProductKeywordRetrieval;
 use App\ContextBuilding\BuildContext;
+use App\ContextBuilding\ContextProfile;
 use App\Models\CodeChunk;
 use App\Models\IndexRun;
 use App\Models\Project;
@@ -194,6 +198,9 @@ class CodeChunkingTest extends TestCase
             $repeat = $builder->ensurePrepared($revision->id);
             $this->assertTrue($repeat['reused']);
             $this->assertSame(0, $repeat['chunks']);
+            $this->assertFalse($builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource)['reused']);
+            $this->assertTrue($builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource)['reused']);
+            $this->assertSame([], app(ProductKeywordRetrieval::class)->retrieve($revision->id, 'answer', ChunkingProfile::ProductSource));
         }
         $this->assertNotSame($first->fresh()->metadata['chunk_preparation']['identity'], $second->fresh()->metadata['chunk_preparation']['identity']);
     }
@@ -315,6 +322,83 @@ class CodeChunkingTest extends TestCase
         $this->artisan('thesis:build-chunks', ['revisionId' => $revision->id])
             ->expectsOutputToContain('must not contain symbolic links')->assertFailed();
         $this->assertDatabaseCount('code_chunks', 0);
+    }
+
+    public function test_product_profile_prepares_supported_sources_and_repairs_its_own_rows(): void
+    {
+        $files = [
+            'app/Runner.php' => '<?php function run(): int { return 1; }',
+            'resources/js/session.js' => 'export const session = true;',
+            'resources/js/login.jsx' => 'export const login = <button />;',
+            'resources/js/auth.ts' => "export const start = true;\r\nexport const retrySession = true;\n",
+            'resources/js/Order.tsx' => 'export const order = <main />;',
+            'resources/views/orders.blade.php' => '<main>{{ $order->id }}</main>',
+            'database/schemas/orders.sql' => 'CREATE TABLE orders (id bigint);',
+            '.env.ts' => 'excluded',
+            'node_modules/session.ts' => 'excluded',
+            'storage/query.sql' => 'excluded',
+            'secrets/private.pem' => 'excluded',
+            'settings.json' => '{"session": true}',
+            'binary.js' => "\x00binary",
+            'large.ts' => str_repeat('x', ProductSourceChunker::MAX_FILE_BYTES + 1),
+        ];
+        [$revision, $root] = $this->indexed($files);
+        [$other] = $this->indexed(['resources/js/auth.ts' => 'export const unreachable = true;'], $revision->project);
+        $builder = app(BuildRevisionChunks::class);
+        $legacy = fn () => CodeChunk::query()->where('chunking_profile', ChunkingProfile::PhpLines->value)->orderBy('id')->get()->toArray();
+        $v2 = fn () => CodeChunk::query()->where('project_revision_id', $revision->id)->where('chunking_profile', ChunkingProfile::ProductSource->value);
+        $builder->handle($revision->id);
+        $original = $legacy();
+        $this->assertFalse($builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource)['reused']);
+        $this->assertTrue($builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource)['reused']);
+        $chunks = $v2()->get()->keyBy('metadata.path');
+        $this->assertEqualsCanonicalizing(array_slice(array_keys($files), 0, 7), $chunks->keys()->all());
+        $typescript = $chunks['resources/js/auth.ts'];
+        $this->assertSame($files['resources/js/auth.ts'], $typescript->content);
+        $this->assertSame([1, 2], [$typescript->start_line, $typescript->end_line]);
+        $this->assertSame('TypeScript', $typescript->metadata['language']);
+        $this->assertSame(hash('sha256', $typescript->content), $typescript->metadata['content_hash']);
+        $builder->handle($revision->id);
+        $this->assertSame($chunks->pluck('id')->sort()->values()->all(), $v2()->orderBy('id')->pluck('id')->all());
+        $this->assertSame($original, $legacy());
+        $v2()->whereKey($typescript->id)->delete();
+        $this->assertFalse($builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource)['reused']);
+        $restored = $v2()->get()->sole(fn (CodeChunk $chunk): bool => $chunk->metadata['path'] === 'resources/js/auth.ts');
+        $this->assertSame($typescript->metadata, $restored->metadata);
+        $this->assertSame($original, $legacy());
+
+        $builder->ensurePrepared($other->id, ChunkingProfile::ProductSource);
+        $context = app(BuildContext::class)->buildForProfile($revision->id, 'resources/js/auth.ts retrySession', 'keyword', 'qwen2.5-coder:7b',
+            ContextProfile::fromThesis(), keywordOverride: app(ProductKeywordRetrieval::class), chunkingProfile: ChunkingProfile::ProductSource);
+        $this->assertSame($restored->metadata['stable_id'], $context['selected_chunks'][0]['chunk_id']);
+        $this->assertStringContainsString('export const retrySession', $context['prompt']);
+        $this->assertStringNotContainsString('unreachable', $context['prompt']);
+
+        file_put_contents($root.'/resources/js/auth.ts', 'tampered');
+        $this->expectExceptionMessage('differs from its indexed hash');
+        $builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource);
+    }
+
+    public function test_product_profile_keeps_bounded_php_continuations_and_accurate_line_ranges(): void
+    {
+        $php = "<?php\nclass Large\n{\n    public function run(): void\n    {\n"
+            .str_repeat('        // '.str_repeat('x', 90)."\n", 70)."        \$lateEvidence = 42;\n    }\n}\n";
+        $js = "const first = true;\n".str_repeat('x', ProductSourceChunker::MAX_CHUNK_BYTES + 1)."\nconst last = true;\n";
+        [$revision] = $this->indexed(['Large.php' => $php, 'example.js' => $js]);
+        $builder = app(BuildRevisionChunks::class);
+        $builder->handle($revision->id);
+        $builder->ensurePrepared($revision->id, ChunkingProfile::ProductSource);
+        $chunks = CodeChunk::query()->where('chunking_profile', ChunkingProfile::ProductSource->value)->orderBy('chunk_index')->get();
+        $phpChunks = $chunks->filter(fn (CodeChunk $chunk): bool => $chunk->metadata['path'] === 'Large.php');
+        $this->assertSame($php, $phpChunks->pluck('content')->implode(''));
+        $this->assertGreaterThan(3, $phpChunks->count());
+        foreach ($phpChunks as $chunk) {
+            $this->assertLessThanOrEqual(ProductSourceChunker::MAX_CHUNK_BYTES, strlen($chunk->content));
+            $this->assertLessThanOrEqual(40, $chunk->end_line - $chunk->start_line + 1);
+        }
+        $late = $phpChunks->sole(fn (CodeChunk $chunk): bool => str_contains($chunk->content, 'lateEvidence'));
+        $this->assertSame('Large::run', $late->metadata['symbol_name']);
+        $this->assertSame([1, 3], $chunks->filter(fn (CodeChunk $chunk): bool => $chunk->metadata['path'] === 'example.js')->pluck('start_line')->values()->all());
     }
 
     /** @param array<string, string> $files

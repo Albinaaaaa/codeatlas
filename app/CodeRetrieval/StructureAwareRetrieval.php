@@ -2,6 +2,7 @@
 
 namespace App\CodeRetrieval;
 
+use App\CodeChunking\ChunkingProfile;
 use App\Models\CodeChunk;
 use Illuminate\Support\Facades\DB;
 
@@ -17,9 +18,9 @@ final class StructureAwareRetrieval implements RetrievalStrategy
     public function __construct(private readonly RevisionChunks $chunks, private readonly KeywordRetrieval $keyword) {}
 
     /** @return list<Candidate> */
-    public function retrieve(int $revisionId, string $question): array
+    public function retrieve(int $revisionId, string $question, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
     {
-        $chunks = $this->chunks->load($revisionId, $question);
+        $chunks = $this->chunks->load($revisionId, $question, $profile);
         $seeds = array_slice($this->keyword->matches($chunks, $question), 0, self::SEED_LIMIT);
         if ($seeds === []) {
             return [];

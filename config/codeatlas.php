@@ -16,6 +16,8 @@ return [
     'ask' => [
         'default_retrieval_method' => 'keyword',
         'keyword_v2' => (bool) env('CODEATLAS_ASK_KEYWORD_V2', false),
+        'product_chunking_v2' => (bool) env('CODEATLAS_ASK_PRODUCT_CHUNKING_V2', false),
+        'smart_retrieval' => (bool) env('CODEATLAS_ASK_SMART_RETRIEVAL', false),
     ],
 
     'repository_scan' => [

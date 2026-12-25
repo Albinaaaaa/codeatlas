@@ -67,18 +67,26 @@ class AnswerRepositoryQuestionJob implements ShouldBeUnique, ShouldQueue
             }
 
             // This service reads and verifies the immutable snapshot; it never scans the live project source.
-            $chunks->ensurePrepared($revision->id);
+            $chunks->ensurePrepared($revision->id, $question->chunkingProfile());
             $question->forceFill(['status' => 'running', 'heartbeat_at' => now()])->save();
             $attempt = $inference->handle($question);
             $context = $attempt['context'];
 
             $selected = $this->safeChunks($context['selected_chunks']);
+            $assessment = $attempt['evidence'] ?? null;
+            $withheld = $assessment !== null && $assessment['status'] !== 'sufficient';
             $evidence = [
                 'source_context' => $this->safeContext($context['selected_context'], $selected),
                 'source_chunks' => $selected,
-                'prompt_sha256' => $context['prompt_hash'],
-                'estimated_prompt_tokens' => $context['token_usage']['prompt_tokens'],
+                'retrieval_evidence' => $assessment,
+                'prompt_sha256' => $withheld ? null : $context['prompt_hash'],
+                'estimated_prompt_tokens' => $withheld ? null : $context['token_usage']['prompt_tokens'],
             ];
+            if ($withheld) {
+                $question->forceFill($evidence + ['status' => 'completed', 'heartbeat_at' => now(), 'completed_at' => now()])->save();
+
+                return;
+            }
             $failure = $attempt['error'];
             if ($failure !== null) {
                 $status = $failure->submissionAttempted ? 'incomplete' : 'failed';

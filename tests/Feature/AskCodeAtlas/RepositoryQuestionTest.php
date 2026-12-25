@@ -483,6 +483,7 @@ class RepositoryQuestionTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('model');
 
         // A pre-upgrade row has the original model ID and original idempotency digest.
+        config(['codeatlas.ask.product_chunking_v2' => true]);
         $legacy = RepositoryQuestion::query()->create([
             'public_id' => (string) Str::uuid(), 'user_id' => $project->user_id, 'project_id' => $project->id,
             'project_revision_id' => $revision->id, 'revision_fingerprint' => $fixture['row']['revision_fingerprint'],
@@ -517,25 +518,27 @@ class RepositoryQuestionTest extends TestCase
             && $request['options']['num_ctx'] === 4096 && $request['options']['num_predict'] === 64);
         $this->getJson('/projects/'.$project->id.'/ask/'.$legacy->public_id)->assertOk()
             ->assertJsonPath('model', $payload['model'])->assertJsonPath('answer', 'Legacy answer.')
-            ->assertJsonPath('retrieval_version', 1)
+            ->assertJsonPath('retrieval_version', 1)->assertJsonPath('chunking_profile', 'php-lines-v1')
             ->assertJsonPath('status', 'completed')->assertJsonPath('metrics.actual_input_tokens', null);
     }
 
-    public function test_keyword_version_is_pinned_when_the_flag_changes_before_processing_or_replay(): void
+    public function test_retrieval_and_chunking_are_pinned_when_flags_change_before_processing_or_replay(): void
     {
         $revision = $this->researchFixture()['revision'];
         $project = $revision->project;
         $url = "/projects/{$project->id}/ask";
         $this->actingAs($project->owner);
         Queue::fake();
-        config(['services.ollama.lock_store' => 'array', 'codeatlas.ask.keyword_v2' => false]);
+        config(['services.ollama.lock_store' => 'array', 'codeatlas.ask.keyword_v2' => false, 'codeatlas.ask.product_chunking_v2' => false]);
         $payload = ['retrieval_method' => 'keyword', 'question' => 'answer.php'] + $this->payload($revision->id);
-        $v1 = $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 1)->json('id');
+        $v1 = $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 1)
+            ->assertJsonPath('chunking_profile', 'php-lines-v1')->json('id');
 
-        config(['codeatlas.ask.keyword_v2' => true]);
-        $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('id', $v1);
+        config(['codeatlas.ask.keyword_v2' => true, 'codeatlas.ask.product_chunking_v2' => true]);
+        $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('id', $v1)->assertJsonPath('chunking_profile', 'php-lines-v1');
         $second = ['idempotency_key' => (string) Str::uuid()] + $payload;
-        $v2 = $this->postJson($url, $second)->assertAccepted()->assertJsonPath('retrieval_version', 2)->json('id');
+        $v2 = $this->postJson($url, $second)->assertAccepted()->assertJsonPath('retrieval_version', 2)
+            ->assertJsonPath('chunking_profile', 'product-source-v2')->json('id');
         Queue::assertPushed(AnswerRepositoryQuestionJob::class, 2);
 
         Http::fake([
@@ -546,12 +549,42 @@ class RepositoryQuestionTest extends TestCase
         app()->call([new AnswerRepositoryQuestionJob($first->id), 'handle']);
         $this->assertStringStartsWith('keyword: ', $first->refresh()->source_chunks[0]['reason']);
 
-        config(['codeatlas.ask.keyword_v2' => false]);
+        $this->assertArrayNotHasKey('product_chunk_preparation', $revision->refresh()->metadata);
+        config(['codeatlas.ask.keyword_v2' => false, 'codeatlas.ask.product_chunking_v2' => false]);
         $this->postJson($url, $second)->assertAccepted()->assertJsonPath('id', $v2)->assertJsonPath('retrieval_version', 2);
         $latest = RepositoryQuestion::query()->where('public_id', $v2)->sole();
         app()->call([new AnswerRepositoryQuestionJob($latest->id), 'handle']);
         $this->assertStringStartsWith('keyword v2: ', $latest->refresh()->source_chunks[0]['reason']);
-        $this->getJson("$url/$v2")->assertOk()->assertJsonPath('retrieval_version', 2);
+        $this->assertArrayHasKey('product_chunk_preparation', $revision->refresh()->metadata);
+        $this->assertNotSame($first->source_chunks[0]['chunk_id'], $latest->source_chunks[0]['chunk_id']);
+        $this->getJson("$url/$v2")->assertOk()->assertJsonPath('retrieval_version', 2)->assertJsonPath('chunking_profile', 'product-source-v2');
+    }
+
+    public function test_smart_retrieval_withholds_unsupported_workflows_and_preserves_pinned_replays(): void
+    {
+        $revision = $this->researchFixture()['revision'];
+        $project = $revision->project;
+        $url = "/projects/{$project->id}/ask";
+        $this->actingAs($project->owner);
+        Queue::fake();
+        Http::preventStrayRequests();
+        Http::fake();
+        $payload = ['retrieval_method' => 'smart', 'question' => 'How are orders processed?'] + $this->payload($revision->id);
+        config(['codeatlas.ask.smart_retrieval' => false]);
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('retrieval_method');
+        config(['codeatlas.ask.smart_retrieval' => true]);
+        $id = $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('retrieval_version', 1)->json('id');
+        config(['codeatlas.ask.smart_retrieval' => false]);
+        $this->postJson($url, $payload)->assertAccepted()->assertJsonPath('id', $id);
+        Queue::assertPushed(AnswerRepositoryQuestionJob::class, 1);
+        $question = RepositoryQuestion::query()->where('public_id', $id)->sole();
+        app()->call([new AnswerRepositoryQuestionJob($question->id), 'handle']);
+        $this->getJson("$url/$id")->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('answer', null)
+            ->assertJsonPath('retrieval_evidence.status', 'no_evidence')->assertJsonPath('sources', [])
+            ->assertJsonPath('metrics.estimated_prompt_tokens', null);
+        Http::assertNothingSent();
+        $this->assertNull($question->refresh()->prompt_sha256);
+        $this->assertStringNotContainsString('no_evidence', (string) $question->getRawOriginal('retrieval_evidence'));
     }
 
     /** @return array<string, mixed> */

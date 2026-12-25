@@ -13,7 +13,7 @@ use RuntimeException;
 
 final class BuildRevisionChunks
 {
-    public function __construct(private readonly PhpCodeChunker $chunker) {}
+    public function __construct(private readonly PhpCodeChunker $chunker, private readonly ProductSourceChunker $product) {}
 
     /** @return array{files: int, chunks: int, created: int, updated: int} */
     public function handle(int $revisionId): array
@@ -25,26 +25,26 @@ final class BuildRevisionChunks
     }
 
     /** @return array{files: int, chunks: int, created: int, updated: int, reused: bool} */
-    public function ensurePrepared(int $revisionId): array
+    public function ensurePrepared(int $revisionId, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
     {
-        return $this->prepare($revisionId, true);
+        return $this->prepare($revisionId, true, $profile);
     }
 
     /** @return array{files: int, chunks: int, created: int, updated: int, reused: bool} */
-    private function prepare(int $revisionId, bool $reuse): array
+    private function prepare(int $revisionId, bool $reuse, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
     {
-        return DB::transaction(function () use ($revisionId, $reuse): array {
+        return DB::transaction(function () use ($revisionId, $reuse, $profile): array {
             // Read readiness only after taking the same cross-process lock as explicit rebuilds.
             $revision = ProjectRevision::query()->lockForUpdate()->find($revisionId);
             if ($revision === null) {
                 throw new RuntimeException('Project revision does not exist.');
             }
-            $files = CodeFile::query()->where('project_id', $revision->project_id)
-                ->where('project_revision_id', $revision->id)->where('language', 'PHP');
+            $files = CodeFile::query()->where('project_id', $revision->project_id)->where('project_revision_id', $revision->id);
+            $php = (clone $files)->where('language', 'PHP');
             $run = $revision->indexRuns()->where('project_id', $revision->project_id)->latest('id')->first();
             $statistics = $run?->getAttribute('statistics');
             if ($run === null || $run->status !== 'completed'
-                || ! is_array($statistics) || ($statistics['php_files_analyzed'] ?? null) !== $files->count()) {
+                || ! is_array($statistics) || ($statistics['php_files_analyzed'] ?? null) !== $php->count()) {
                 throw new RuntimeException('Revision requires a completed PHP index before building chunks.');
             }
             $metadata = $revision->getAttribute('metadata');
@@ -59,32 +59,48 @@ final class BuildRevisionChunks
             if (! is_dir($root)) {
                 throw new RuntimeException('Revision snapshot is unavailable.');
             }
-            $manifest = $files->orderBy('id')->get(['id', 'path', 'content_hash', 'line_count']);
+            $legacy = $profile === ChunkingProfile::PhpLines;
+            $marker = $legacy ? 'chunk_preparation' : 'product_chunk_preparation';
+            $manifest = $legacy ? $php->orderBy('id')->get(['id', 'path', 'content_hash', 'line_count'])
+                : $files->whereIn('language', $this->product->languages())
+                    ->where('size_bytes', '<=', ProductSourceChunker::MAX_FILE_BYTES)
+                    ->orderBy('id')->get(['id', 'path', 'content_hash', 'line_count', 'language', 'size_bytes'])
+                    ->filter($this->product->includes(...))->values();
+            $profileScope = ['project_id' => $revision->project_id, 'project_revision_id' => $revision->id,
+                'chunking_profile' => $profile->value];
             $identity = hash('sha256', json_encode([
                 1, $revision->project_id, $revision->id, $revision->project_source_id, $revision->identifier,
-                $snapshot, PhpCodeChunker::VERSION, $manifest->toArray(),
+                $snapshot, $profile->value, $manifest->toArray(),
             ], JSON_THROW_ON_ERROR));
-            $preparation = $metadata['chunk_preparation'] ?? null;
+            $preparation = $metadata[$marker] ?? null;
             $stored = $reuse && is_array($preparation) && ($preparation['identity'] ?? null) === $identity
-                && ($preparation['algorithm_version'] ?? null) === PhpCodeChunker::VERSION
-                ? $this->chunkManifest($revision) : null;
+                && ($preparation['algorithm_version'] ?? null) === $profile->value
+                ? $this->chunkManifest($profileScope) : null;
             $ready = $stored !== null && $stored === ($preparation['manifest'] ?? null);
             $result = ['files' => 0, 'chunks' => $ready ? $stored['chunks'] : 0, 'created' => 0, 'updated' => 0, 'reused' => $ready];
             foreach ($manifest as $file) {
                 $path = $this->inside($root, $file->path);
-                $content = is_file($path) && is_readable($path) ? file_get_contents($path) : false;
+                $content = is_file($path) && is_readable($path)
+                    ? file_get_contents($path, length: $legacy ? null : ProductSourceChunker::MAX_FILE_BYTES + 1) : false;
                 if ($content === false || ! hash_equals($file->content_hash, hash('sha256', $content))) {
                     throw new RuntimeException('Snapshot file is unreadable or differs from its indexed hash: '.$file->path);
+                }
+                if (! $legacy && strlen($content) > ProductSourceChunker::MAX_FILE_BYTES) {
+                    throw new RuntimeException('Snapshot file exceeds the product chunking limit: '.$file->path);
                 }
                 $result['files']++;
                 if ($ready) {
                     continue;
                 }
-                $symbols = CodeSymbol::query()->where('project_id', $revision->project_id)
-                    ->where('project_revision_id', $revision->id)->where('code_file_id', $file->id)->get();
-                $chunks = $this->chunker->chunks(new PhpFileInput((int) $file->id, $file->path, $content), $symbols);
-                $scope = ['project_id' => $revision->project_id, 'project_revision_id' => $revision->id, 'code_file_id' => $file->id];
+                $symbols = $legacy || $file->language === 'PHP' ? CodeSymbol::query()->where('project_id', $revision->project_id)
+                    ->where('project_revision_id', $revision->id)->where('code_file_id', $file->id)->get() : [];
+                $input = new PhpFileInput((int) $file->id, $file->path, $content);
+                $chunks = $legacy ? $this->chunker->chunks($input, $symbols)
+                    : $this->product->chunks($input, (string) $file->language, $file->content_hash, $symbols);
+                $scope = [...$profileScope, 'code_file_id' => $file->id];
+                $count = 0;
                 foreach ($chunks as $index => $attributes) {
+                    $count++;
                     $chunk = CodeChunk::query()->where([...$scope, 'chunk_index' => $index])->first() ?? new CodeChunk;
                     $new = ! $chunk->exists;
                     // PostgreSQL jsonb reorders object keys; equivalent metadata must remain unchanged.
@@ -98,17 +114,16 @@ final class BuildRevisionChunks
                     }
                 }
                 CodeChunk::query()->where($scope)->where(fn ($query) => $query
-                    ->where('chunk_index', '<', 0)->orWhere('chunk_index', '>=', count($chunks)))->delete();
-                $result['chunks'] += count($chunks);
+                    ->where('chunk_index', '<', 0)->orWhere('chunk_index', '>=', $count))->delete();
+                $result['chunks'] += $count;
             }
             if (! $ready) {
-                CodeChunk::query()->where('project_id', $revision->project_id)->where('project_revision_id', $revision->id)
-                    ->whereNotIn('code_file_id', $manifest->modelKeys())->delete();
+                CodeChunk::query()->where($profileScope)->whereNotIn('code_file_id', $manifest->modelKeys())->delete();
                 // The marker and all reconciled rows become visible together, including an empty preparation.
                 $revision->forceFill(['metadata' => [
                     ...$metadata,
-                    'chunk_preparation' => ['identity' => $identity, 'algorithm_version' => PhpCodeChunker::VERSION,
-                        'manifest' => $this->chunkManifest($revision)],
+                    $marker => ['identity' => $identity, 'algorithm_version' => $profile->value,
+                        'manifest' => $this->chunkManifest($profileScope)],
                 ]])->save();
             }
 
@@ -116,12 +131,15 @@ final class BuildRevisionChunks
         });
     }
 
-    /** @return array{chunks: int, sha256: string} */
-    private function chunkManifest(ProjectRevision $revision): array
+    /**
+     * @param  array{project_id:int,project_revision_id:int,chunking_profile:string}  $scope
+     * @return array{chunks: int, sha256: string}
+     */
+    private function chunkManifest(array $scope): array
     {
         $hash = hash_init('sha256');
         $count = 0;
-        foreach (CodeChunk::query()->where('project_id', $revision->project_id)->where('project_revision_id', $revision->id)
+        foreach (CodeChunk::query()->where($scope)
             ->orderBy('code_file_id')->orderBy('chunk_index')->cursor() as $chunk) {
             $metadata = $chunk->getAttribute('metadata');
             if (is_array($metadata)) {

@@ -2,6 +2,7 @@
 
 namespace App\ContextBuilding;
 
+use App\CodeChunking\ChunkingProfile;
 use App\CodeRetrieval\BaselineRetrieval;
 use App\CodeRetrieval\KeywordRetrieval;
 use App\CodeRetrieval\RetrievalStrategy;
@@ -34,8 +35,11 @@ final class BuildContext
         return $this->buildForProfile($revisionId, $question, $method, $model, ContextProfile::fromThesis(), $budget);
     }
 
-    /** @return array<string,mixed> */
-    public function buildForProfile(int $revisionId, string $question, string $method, string $model, ContextProfile $profile, ?int $budget = null, ?RetrievalStrategy $keywordOverride = null): array
+    /**
+     * @param  list<array{chunk_id:string,revision_id:int,revision_identifier:string,path:string,start_line:int,end_line:int,rank:int,score:?int,reason:string}>|null  $preparedCandidates
+     * @return array<string,mixed>
+     */
+    public function buildForProfile(int $revisionId, string $question, string $method, string $model, ContextProfile $profile, ?int $budget = null, ?RetrievalStrategy $keywordOverride = null, ChunkingProfile $chunkingProfile = ChunkingProfile::PhpLines, ?array $preparedCandidates = null): array
     {
         if ($revisionId < 1 || trim($question) === '' || ! mb_check_encoding($question, 'UTF-8')) {
             throw new InvalidArgumentException('A positive revision ID and a non-empty UTF-8 question are required.');
@@ -44,7 +48,7 @@ final class BuildContext
         if ($revision === null) {
             throw new InvalidArgumentException('Project revision does not exist.');
         }
-        $strategy = match ($method) {
+        $strategy = $method === 'smart' && $preparedCandidates !== null ? null : match ($method) {
             'baseline' => $this->baseline, 'keyword' => $keywordOverride ?? $this->keyword, 'structure_aware' => $this->structure,
             default => throw new InvalidArgumentException('Supported methods: baseline, keyword, structure_aware.'),
         };
@@ -65,12 +69,14 @@ final class BuildContext
         if ($usage['total_reserved_tokens'] > $window) {
             throw new ContextBudgetExceeded('Question, prompt overhead, safety margin and reserved output exceed the model context window.');
         }
-        $candidates = $strategy->retrieve($revisionId, $question);
+        $candidates = $strategy === null ? $preparedCandidates : $strategy->retrieve($revisionId, $question, $chunkingProfile);
+        assert($candidates !== null);
         $byId = [];
         // Retrieval returns provenance, not source. Hydrate only candidate content in scoped batches.
         if ($candidates !== []) {
             $wanted = array_fill_keys(array_column($candidates, 'chunk_id'), true);
             $query = CodeChunk::query()->where('project_id', $revision->project_id)->where('project_revision_id', $revision->id)
+                ->where('chunking_profile', $chunkingProfile->value)
                 ->select(['id', 'code_file_id', 'content', 'start_line', 'end_line', 'metadata'])->with('codeFile');
             foreach (array_chunk(array_keys($wanted), 500) as $ids) {
                 foreach ((clone $query)->whereIn('metadata->stable_id', $ids)->get() as $chunk) {
@@ -95,7 +101,7 @@ final class BuildContext
         $sourceTokens = 0;
         foreach ($candidates as $candidate) {
             $chunk = $byId[$candidate['chunk_id']] ?? null;
-            if ($chunk === null || $chunk->codeFile->path !== $candidate['path']
+            if ($chunk === null || $candidate['revision_id'] !== $revisionId || $chunk->codeFile->path !== $candidate['path']
                 || $chunk->start_line !== $candidate['start_line'] || $chunk->end_line !== $candidate['end_line']) {
                 throw new InvalidArgumentException('Retrieved chunks changed during context construction; retry with a stable index.');
             }

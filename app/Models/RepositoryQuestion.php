@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\CodeChunking\ChunkingProfile;
+use App\CodeRetrieval\SmartRetrieval;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Carbon;
@@ -10,10 +12,12 @@ use Illuminate\Support\Carbon;
  * @property list<array{source: string, content: string}>|null $source_context
  * @property list<array<string, mixed>>|null $source_chunks
  * @property Carbon|null $consented_at
+ * @property ChunkingProfile|null $chunking_profile
+ * @property array<string, mixed>|null $retrieval_evidence
  */
 class RepositoryQuestion extends Model
 {
-    protected $hidden = ['question', 'answer', 'source_context', 'source_chunks'];
+    protected $hidden = ['question', 'answer', 'source_context', 'source_chunks', 'retrieval_evidence'];
 
     /** @var list<string> */
     protected $fillable = [
@@ -23,17 +27,31 @@ class RepositoryQuestion extends Model
         'inference_wall_ms', 'completion_status', 'stop_reason', 'safe_error', 'idempotency_key', 'request_sha256',
         'queued_at', 'started_at', 'heartbeat_at', 'completed_at',
         'requested_provider', 'returned_model', 'model_profile_version', 'error_code',
-        'consent_version', 'consented_at', 'actual_total_tokens', 'retrieval_version',
+        'consent_version', 'consented_at', 'actual_total_tokens', 'retrieval_version', 'chunking_profile',
     ];
 
     public static function configuredRetrievalVersion(string $method): int
     {
+        if ($method === 'smart') {
+            return SmartRetrieval::VERSION;
+        }
+
         return $method === 'keyword' && config('codeatlas.ask.keyword_v2') === true ? 2 : 1;
     }
 
     public function retrievalVersion(): int
     {
         return $this->retrieval_version ?? 1;
+    }
+
+    public static function configuredChunkingProfile(): ChunkingProfile
+    {
+        return config('codeatlas.ask.product_chunking_v2') === true ? ChunkingProfile::ProductSource : ChunkingProfile::PhpLines;
+    }
+
+    public function chunkingProfile(): ChunkingProfile
+    {
+        return $this->chunking_profile ?? ChunkingProfile::PhpLines;
     }
 
     public function fingerprint(): string
@@ -89,6 +107,8 @@ class RepositoryQuestion extends Model
             'actual_output_tokens' => 'integer',
             'actual_total_tokens' => 'integer',
             'retrieval_version' => 'integer',
+            'chunking_profile' => ChunkingProfile::class,
+            'retrieval_evidence' => 'encrypted:array',
             'inference_duration_ns' => 'integer',
             'inference_wall_ms' => 'decimal:3',
         ];

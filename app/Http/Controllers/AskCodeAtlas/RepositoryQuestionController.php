@@ -52,6 +52,7 @@ class RepositoryQuestionController extends Controller
                 'provider' => $question->requested_provider ?? 'ollama',
                 'retrieval_method' => $question->retrieval_method,
                 'retrieval_version' => $question->retrievalVersion(),
+                'chunking_profile' => $question->chunkingProfile()->value,
                 'status' => $question->status,
                 'revision' => $question->revision->identifier,
                 'created_at' => $this->timestamp($question, 'created_at'),
@@ -102,6 +103,10 @@ class RepositoryQuestionController extends Controller
                 ->header('Cache-Control', 'private, no-store');
         }
 
+        if ($method === 'smart' && config('codeatlas.ask.smart_retrieval') !== true) {
+            throw ValidationException::withMessages(['retrieval_method' => __('ui.ask.smart_unavailable')]);
+        }
+
         $revision = ProjectRevision::query()->where('project_id', $project->id)
             ->whereKey($request->integer('revision_id'))->whereHas('indexRuns', fn ($query) => $query->where('project_id', $project->id)->where('status', 'completed'))->firstOrFail();
         $fingerprint = $revision->snapshotFingerprint();
@@ -129,6 +134,7 @@ class RepositoryQuestionController extends Controller
                 'consented_at' => $consent !== null ? now() : null,
                 'retrieval_method' => $method,
                 'retrieval_version' => RepositoryQuestion::configuredRetrievalVersion($method),
+                'chunking_profile' => RepositoryQuestion::configuredChunkingProfile(),
                 'status' => 'queued',
                 'idempotency_key' => $key,
                 'request_sha256' => $requestHash,
@@ -178,6 +184,7 @@ class RepositoryQuestionController extends Controller
             'answer' => $question->answer,
             'sources' => is_array($context) ? $context : [],
             'selected_chunks' => is_array($chunks) ? $chunks : [],
+            'retrieval_evidence' => $question->retrieval_evidence,
             'metrics' => [
                 'estimated_prompt_tokens' => $question->estimated_prompt_tokens,
                 'actual_input_tokens' => $question->actual_input_tokens,
@@ -204,6 +211,7 @@ class RepositoryQuestionController extends Controller
             'returned_model' => $question->returned_model,
             'retrieval_method' => $question->retrieval_method,
             'retrieval_version' => $question->retrievalVersion(),
+            'chunking_profile' => $question->chunkingProfile()->value,
             'revision' => $question->revision->identifier,
             'revision_fingerprint' => $question->revision_fingerprint,
             'status' => $question->status,

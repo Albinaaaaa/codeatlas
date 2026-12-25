@@ -24,6 +24,7 @@ type HistoryQuestion = {
     returned_model?: string | null;
     retrieval_method: string;
     retrieval_version: number;
+    chunking_profile: string;
     status: Status;
     revision: string;
     created_at: string | null;
@@ -35,6 +36,13 @@ type Detail = HistoryQuestion & {
     started_at: string | null;
     completed_at: string | null;
     answer: string | null;
+    retrieval_evidence: {
+        status: 'sufficient' | 'partial' | 'ambiguous' | 'no_evidence';
+        intent: string;
+        entities: string[];
+        alternatives: string[];
+        missing: string[];
+    } | null;
     sources: { source: string; content: string }[];
     selected_chunks: {
         path: string;
@@ -84,6 +92,7 @@ type Props = {
         methods: string[];
         default_retrieval_method: string;
         keyword_retrieval_version: number;
+        chunking_profile: string;
     };
     endpoints: { history: string; store: string; detail: string };
 };
@@ -825,6 +834,12 @@ export default function AskIndex({
                                                         )}
                                                     </p>
                                                 )}
+                                                <p className="text-xs text-muted-foreground">
+                                                    {t('ask.chunking_profile', {
+                                                        profile:
+                                                            configuration.chunking_profile,
+                                                    })}
+                                                </p>
                                                 <InputError
                                                     id="retrieval-method-error"
                                                     message={
@@ -1149,6 +1164,29 @@ export default function AskIndex({
                                                         {t(
                                                             `ask.methods.${detail.retrieval_method}`,
                                                         )}
+                                                        <span className="block text-xs text-muted-foreground">
+                                                            {t(
+                                                                'ask.chunking_profile',
+                                                                {
+                                                                    profile:
+                                                                        detail.chunking_profile,
+                                                                },
+                                                            )}
+                                                        </span>
+                                                        {detail.retrieval_method ===
+                                                            'smart' && (
+                                                            <span className="block text-xs text-muted-foreground">
+                                                                {t(
+                                                                    'ask.smart_version',
+                                                                    {
+                                                                        version:
+                                                                            String(
+                                                                                detail.retrieval_version,
+                                                                            ),
+                                                                    },
+                                                                )}
+                                                            </span>
+                                                        )}
                                                         {detail.retrieval_method ===
                                                             'keyword' && (
                                                             <span className="block text-xs text-muted-foreground">
@@ -1196,6 +1234,53 @@ export default function AskIndex({
                                                     {detail.safe_error}
                                                 </p>
                                             )}
+                                            {detail.retrieval_evidence && (
+                                                <div className="space-y-2 rounded-md border p-3 text-sm">
+                                                    <p>
+                                                        {t(
+                                                            `ask.evidence.${detail.retrieval_evidence.status}`,
+                                                        )}
+                                                    </p>
+                                                    {detail.retrieval_evidence
+                                                        .alternatives.length >
+                                                        0 && (
+                                                        <p>
+                                                            {t(
+                                                                'ask.evidence_alternatives',
+                                                                {
+                                                                    entities:
+                                                                        detail.retrieval_evidence.alternatives.join(
+                                                                            ', ',
+                                                                        ),
+                                                                },
+                                                            )}
+                                                        </p>
+                                                    )}
+                                                    {detail.retrieval_evidence
+                                                        .missing.length > 0 && (
+                                                        <p className="text-muted-foreground">
+                                                            {t(
+                                                                'ask.evidence_missing',
+                                                                {
+                                                                    categories:
+                                                                        detail.retrieval_evidence.missing
+                                                                            .map(
+                                                                                (
+                                                                                    category,
+                                                                                ) =>
+                                                                                    t(
+                                                                                        `ask.evidence_categories.${category}`,
+                                                                                    ),
+                                                                            )
+                                                                            .join(
+                                                                                ', ',
+                                                                            ),
+                                                                },
+                                                            )}
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            )}
                                             {detail.answer && (
                                                 <div className="space-y-2">
                                                     <h2 className="font-medium">
@@ -1230,7 +1315,15 @@ export default function AskIndex({
                                                 {t('ask.sources')}
                                             </CardTitle>
                                             <p className="text-sm text-muted-foreground">
-                                                {t('ask.sources_help')}
+                                                {t(
+                                                    detail.retrieval_evidence &&
+                                                        detail
+                                                            .retrieval_evidence
+                                                            .status !==
+                                                            'sufficient'
+                                                        ? 'ask.evidence_sources_help'
+                                                        : 'ask.sources_help',
+                                                )}
                                             </p>
                                         </CardHeader>
                                         <CardContent className="space-y-4">

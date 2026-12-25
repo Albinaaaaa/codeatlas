@@ -3,6 +3,7 @@
 namespace App\AskCodeAtlas;
 
 use App\CodeRetrieval\ProductKeywordRetrieval;
+use App\CodeRetrieval\SmartRetrieval;
 use App\ContextBuilding\BuildContext;
 use App\ContextBuilding\ContextBudgetExceeded;
 use App\ContextBuilding\ContextProfile;
@@ -22,9 +23,10 @@ final readonly class GenerateRepositoryAnswer
         private GenerationProviderResolver $providers,
         private GroqPilot $pilot,
         private ProductKeywordRetrieval $keywordV2,
+        private SmartRetrieval $smart,
     ) {}
 
-    /** @return array{context:array<string,mixed>,result:GenerationResult|null,error:GenerationException|null} */
+    /** @return array{context:array<string,mixed>,evidence:array<string,mixed>|null,result:GenerationResult|null,error:GenerationException|null} */
     public function handle(RepositoryQuestion $question): array
     {
         $providerId = $question->requested_provider ?? 'ollama';
@@ -46,16 +48,28 @@ final readonly class GenerateRepositoryAnswer
             $this->pilot->assertAuthorized($question);
         }
         $profile = $cloud ? $this->pilot->profile() : ContextProfile::fromThesis();
+        $smart = null;
+        if ($question->retrieval_method === 'smart') {
+            if ($question->retrievalVersion() !== SmartRetrieval::VERSION) {
+                throw new InvalidArgumentException('Unsupported Smart Retrieval version.');
+            }
+            $smart = $this->smart->search($question->project_revision_id, $question->question, $question->chunkingProfile());
+        }
         try {
             $context = $this->builder->buildForProfile($question->project_revision_id, $question->question,
                 $question->retrieval_method, $model['model'], $profile,
-                keywordOverride: $question->retrievalVersion() === 2 ? $this->keywordV2 : null);
+                keywordOverride: $question->retrievalVersion() === 2 ? $this->keywordV2 : null,
+                chunkingProfile: $question->chunkingProfile(), preparedCandidates: $smart?->candidates);
         } catch (ContextBudgetExceeded $failure) {
             throw $cloud ? GroqGenerationProvider::failure('context_limit') : $failure;
         }
         if ($context['revision_fingerprint'] !== $question->revision_fingerprint
             || $context['revision_id'] !== $question->project_revision_id || $context['question'] !== $question->question) {
             throw new InvalidArgumentException('Inference provenance did not match the selected repository revision.');
+        }
+        $evidence = $smart?->assess($context['selected_chunks']);
+        if ($evidence !== null && $evidence['status'] !== 'sufficient') {
+            return ['context' => $context, 'evidence' => $evidence, 'result' => null, 'error' => null];
         }
 
         // Existing deployments supply these values through the thesis keys. The catalog controls model eligibility.
@@ -89,9 +103,9 @@ final readonly class GenerateRepositoryAnswer
                 $result = $provider->generate($request);
             }
 
-            return ['context' => $context, 'result' => $result, 'error' => null];
+            return ['context' => $context, 'evidence' => $evidence, 'result' => $result, 'error' => null];
         } catch (GenerationException $failure) {
-            return ['context' => $context, 'result' => null, 'error' => $failure];
+            return ['context' => $context, 'evidence' => $evidence, 'result' => null, 'error' => $failure];
         }
     }
 }

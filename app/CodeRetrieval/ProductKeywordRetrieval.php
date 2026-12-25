@@ -2,6 +2,7 @@
 
 namespace App\CodeRetrieval;
 
+use App\CodeChunking\ChunkingProfile;
 use App\Models\CodeChunk;
 
 /** @phpstan-import-type Candidate from RetrievalStrategy */
@@ -15,11 +16,19 @@ final readonly class ProductKeywordRetrieval implements RetrievalStrategy
     ) {}
 
     /** @return list<Candidate> */
-    public function retrieve(int $revisionId, string $question): array
+    public function retrieve(int $revisionId, string $question, ChunkingProfile $profile = ChunkingProfile::PhpLines): array
+    {
+        return $this->rank($this->chunks->load($revisionId, $question, $profile), $question);
+    }
+
+    /** @param list<CodeChunk> $chunks
+     * @return list<Candidate>
+     */
+    public function rank(array $chunks, string $question): array
     {
         $query = $this->normalizer->normalize($question);
         $ranked = [];
-        foreach ($this->chunks->load($revisionId, $question) as $chunk) {
+        foreach ($chunks as $chunk) {
             if (preg_match('/[\p{L}\p{N}]/u', $chunk->content) !== 1) {
                 continue;
             }
